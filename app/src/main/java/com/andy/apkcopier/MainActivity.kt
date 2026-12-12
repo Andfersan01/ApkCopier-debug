@@ -16,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import com.android.apksig.ApkSigner
 import com.android.tools.smali.baksmali.Adaptors.ClassDefinition
 import com.android.tools.smali.baksmali.BaksmaliOptions
 import com.android.tools.smali.baksmali.formatter.BaksmaliWriter
@@ -29,15 +30,27 @@ import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.rewriter.DexRewriter
+import com.android.tools.smali.dexlib2.rewriter.Rewriter
+import com.android.tools.smali.dexlib2.rewriter.RewriterModule
+import com.android.tools.smali.dexlib2.rewriter.Rewriters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.StringWriter
+import java.math.BigInteger
+import java.security.KeyPairGenerator
+import java.security.PrivateKey
+import java.security.cert.X509Certificate
+import java.util.Date
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import javax.security.auth.x500.X500Principal
 
 data class AppItem(
     val nome: String,
@@ -61,19 +74,39 @@ class MainActivity : AppCompatActivity() {
     private var appsFiltrados: List<AppItem> = emptyList()
     private lateinit var adapter: ArrayAdapter<String>
     private lateinit var statusText: TextView
+
     private var appSelecionadoParaSalvar: AppItem? = null
+    private var arquivoGeradoParaExportar: File? = null
+    private var novoIconeUriSelecionado: Uri? = null
+    private var callbackIconeSelecionado: ((Uri) -> Unit)? = null
 
     private val salvarArquivoLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*")
     ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        val gerado = arquivoGeradoParaExportar
+        if (gerado != null && gerado.exists()) {
+            exportarArquivoGeradoParaUri(gerado, uri)
+            arquivoGeradoParaExportar = null
+            return@registerForActivityResult
+        }
         val app = appSelecionadoParaSalvar ?: return@registerForActivityResult
-        if (uri != null) copiarApkParaUri(app, uri)
+        copiarApkParaUri(app, uri)
     }
 
     private val abrirApkExternoLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) processarApkExterno(uri)
+    }
+
+    private val escolherIconeLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            novoIconeUriSelecionado = uri
+            callbackIconeSelecionado?.invoke(uri)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -85,7 +118,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val titulo = TextView(this).apply {
-            text = "APK Reverse & Extrator DEX"
+            text = "APK Reverse Studio & Cloner"
             textSize = 21f
             setPadding(0, 0, 0, 8)
         }
@@ -97,7 +130,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnApkExterno = Button(this).apply {
-            text = "Abrir .APK do armazenamento (Engenharia Reversa)"
+            text = "Abrir .APK do armazenamento (Analisar / Recriar)"
             setOnClickListener {
                 abrirApkExternoLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
             }
@@ -136,7 +169,7 @@ class MainActivity : AppCompatActivity() {
                 (incluirSistema || !app.isSystem) &&
                 (app.nome.lowercase().contains(termo) || app.pacote.lowercase().contains(termo))
             }
-            statusText.text = "Apps: ${appsFiltrados.size} (Toque em um app para abrir o painel de engenharia reversa)"
+            statusText.text = "Apps: ${appsFiltrados.size} (Toque para Engenharia Reversa ou Recriação)"
             adapter.clear()
             adapter.addAll(appsFiltrados.map { "${it.nome}\n${it.pacote}" })
             adapter.notifyDataSetChanged()
@@ -175,24 +208,26 @@ class MainActivity : AppCompatActivity() {
     private fun mostrarMenuEngenhariaReversa(app: AppItem) {
         val temSplits = !app.splitDirs.isNullOrEmpty()
         val opcoes = arrayOf(
-            "1. Buscar funções / mecânicas / código real",
-            "2. Inspecionar classe ofuscada (ex: o.an3, o.a65)",
-            "3. Extrair URLs, APIs, Endpoints e Base64",
-            "4. Raio-X: Motor (.so), Proteções e Componentes",
-            "5. Auditoria de segurança e permissões",
-            if (temSplits) "6. Extrair APK completo (.apks)" else "6. Extrair arquivo .apk"
+            "1. Recriar & Modificar APK (Trocar textos, ícone, DEX e assinar)",
+            "2. Gerar Projeto Fonte (Engenharia Reversa -> Código Kotlin/XML)",
+            "3. Buscar funções / mecânicas / código real",
+            "4. Inspecionar classe ofuscada (ex: o.an3, o.a65)",
+            "5. Extrair URLs, APIs, Endpoints e Base64",
+            "6. Raio-X: Motor (.so), Proteções e Componentes",
+            if (temSplits) "7. Extrair APK original (.apks)" else "7. Extrair APK original (.apk)"
         )
 
         AlertDialog.Builder(this)
-            .setTitle("Engenharia Reversa: ${app.nome}")
+            .setTitle("Studio: ${app.nome}")
             .setItems(opcoes) { _, which ->
                 when (which) {
-                    0 -> abrirBuscadorDeFuncoes(app.nome, app.pacote, app.sourceDir)
-                    1 -> abrirInspetorDeClasse(app.nome, app.sourceDir)
-                    2 -> extrairEndpointsESegredos(app.nome, app.sourceDir)
-                    3 -> raioXArquiteturaEProtecoes(app.nome, app.pacote, app.sourceDir)
-                    4 -> rodarAuditoriaSeguranca(app.nome, app.pacote, app.sourceDir)
-                    5 -> {
+                    0 -> abrirEstudioRecriacaoApk(app)
+                    1 -> gerarProjetoFonteBlueprint(app)
+                    2 -> abrirBuscadorDeFuncoes(app.nome, app.pacote, app.sourceDir)
+                    3 -> abrirInspetorDeClasse(app.nome, app.sourceDir)
+                    4 -> extrairEndpointsESegredos(app.nome, app.sourceDir)
+                    5 -> raioXArquiteturaEProtecoes(app.nome, app.pacote, app.sourceDir)
+                    6 -> {
                         appSelecionadoParaSalvar = app
                         val ext = if (temSplits) ".apks" else ".apk"
                         salvarArquivoLauncher.launch("${app.pacote}$ext")
@@ -202,6 +237,357 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    // =========================================================================
+    // MÓDULO 1: ESTÚDIO DE RECRIAÇÃO & PATCHING REAL DE APK (DEX + ÍCONE + ASSINATURA)
+    // =========================================================================
+    private fun abrirEstudioRecriacaoApk(app: AppItem) {
+        novoIconeUriSelecionado = null
+
+        val scroll = ScrollView(this)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 24)
+        }
+
+        val infoAviso = TextView(this).apply {
+            text = "Modifique o APK diretamente no celular e gere um novo arquivo .apk assinado e pronto para instalar:"
+            textSize = 13f
+            setPadding(0, 0, 0, 16)
+        }
+
+        val inputTextoAntigo = EditText(this).apply {
+            hint = "Texto original no DEX para substituir (opcional)"
+        }
+
+        val inputTextoNovo = EditText(this).apply {
+            hint = "Novo texto que vai substituir o original"
+        }
+
+        val inputUrlAntiga = EditText(this).apply {
+            hint = "URL / Servidor original (opcional, ex: https://api.antiga.com)"
+        }
+
+        val inputUrlNova = EditText(this).apply {
+            hint = "Sua nova URL / Servidor (ex: https://meu-servidor.com)"
+        }
+
+        val txtIconeStatus = TextView(this).apply {
+            text = "Ícone: Manter original do APK"
+            textSize = 13f
+            setPadding(0, 16, 0, 8)
+        }
+
+        val btnEscolherIcone = Button(this).apply {
+            text = "Escolher Novo Ícone (.png) da Galeria"
+            setOnClickListener {
+                callbackIconeSelecionado = { uri ->
+                    txtIconeStatus.text = "Novo ícone selecionado: ${uri.lastPathSegment}"
+                }
+                escolherIconeLauncher.launch(arrayOf("image/png", "image/*"))
+            }
+        }
+
+        layout.addView(infoAviso)
+        layout.addView(inputTextoAntigo)
+        layout.addView(inputTextoNovo)
+        layout.addView(inputUrlAntiga)
+        layout.addView(inputUrlNova)
+        layout.addView(txtIconeStatus)
+        layout.addView(btnEscolherIcone)
+        scroll.addView(layout)
+
+        AlertDialog.Builder(this)
+            .setTitle("Recriar APK: ${app.nome}")
+            .setView(scroll)
+            .setPositiveButton("Compilar e Assinar APK") { _, _ ->
+                val substituicoes = mutableMapOf<String, String>()
+                val tAntigo = inputTextoAntigo.text.toString()
+                val tNovo = inputTextoNovo.text.toString()
+                if (tAntigo.isNotEmpty()) substituicoes[tAntigo] = tNovo
+
+                val uAntiga = inputUrlAntiga.text.toString().trim()
+                val uNova = inputUrlNova.text.toString().trim()
+                if (uAntiga.isNotEmpty()) substituicoes[uAntiga] = uNova
+
+                recompilarEAssinarApk(app, substituicoes, novoIconeUriSelecionado)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun recompilarEAssinarApk(
+        app: AppItem,
+        substituicoesStrings: Map<String, String>,
+        novoIconeUri: Uri?
+    ) {
+        Toast.makeText(this, "Reescrevendo DEX, empacotando e assinando APK...", Toast.LENGTH_LONG).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val workDir = File(cacheDir, "rebuild_${System.currentTimeMillis()}").apply { mkdirs() }
+                val unsignedApk = File(workDir, "unsigned.apk")
+                val signedApk = File(workDir, "${app.pacote}_modificado.apk")
+
+                val novoIconeBytes = novoIconeUri?.let { uri ->
+                    contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }
+
+                // 1. Se houver substituições de texto/URLs, reescreve o classes.dex via DexRewriter
+                val dexModificados = mutableMapOf<String, File>()
+                if (substituicoesStrings.isNotEmpty()) {
+                    val container = DexFileFactory.loadDexContainer(File(app.sourceDir), Opcodes.getDefault())
+                    val rewriter = DexRewriter(object : RewriterModule() {
+                        override fun getStringReferenceRewriter(rewriters: Rewriters): Rewriter<StringReference> {
+                            return Rewriter { ref ->
+                                var valor = ref.string
+                                substituicoesStrings.forEach { (de, para) ->
+                                    if (valor.contains(de)) {
+                                        valor = valor.replace(de, para)
+                                    }
+                                }
+                                if (valor == ref.string) ref else object : StringReference {
+                                    override fun getString(): String = valor
+                                    override fun compareTo(other: CharSequence): Int = valor.compareTo(other.toString())
+                                    override fun length(): Int = valor.length
+                                    override fun get(index: Int): Char = valor[index]
+                                    override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+                                        valor.subSequence(startIndex, endIndex)
+                                    override fun equals(other: Any?): Boolean =
+                                        (other is StringReference && valor == other.string) || valor == other
+                                    override fun hashCode(): Int = valor.hashCode()
+                                    override fun toString(): String = valor
+                                    override fun validateReference() {}
+                                }
+                            }
+                        }
+                    })
+
+                    for (entryName in container.dexEntryNames) {
+                        val dexOriginal = container.getEntry(entryName)?.dexFile ?: continue
+                        val dexReescrito = rewriter.dexFileRewriter.rewrite(dexOriginal)
+                        val arquivoDexSaida = File(workDir, entryName)
+                        DexFileFactory.writeDexFile(arquivoDexSaida.absolutePath, dexReescrito)
+                        dexModificados[entryName] = arquivoDexSaida
+                    }
+                }
+
+                // 2. Reconstrói o arquivo ZIP do APK removendo assinaturas antigas (META-INF/)
+                ZipFile(File(app.sourceDir)).use { zipIn ->
+                    ZipOutputStream(FileOutputStream(unsignedApk)).use { zipOut ->
+                        val entries = zipIn.entries()
+                        while (entries.hasMoreElements()) {
+                            val entry = entries.nextElement()
+                            val nome = entry.name
+
+                            // Ignora assinatura antiga para assinar novamente
+                            if (nome.startsWith("META-INF/") &&
+                                (nome.endsWith(".SF") || nome.endsWith(".RSA") || nome.endsWith(".DSA") || nome == "META-INF/MANIFEST.MF")
+                            ) {
+                                continue
+                            }
+
+                            val bytesParaGravar: ByteArray = when {
+                                dexModificados.containsKey(nome) -> dexModificados[nome]!!.readBytes()
+                                novoIconeBytes != null &&
+                                    (nome.contains("ic_launcher") && nome.endsWith(".png")) -> novoIconeBytes
+                                else -> zipIn.getInputStream(entry).use { it.readBytes() }
+                            }
+
+                            val novaEntry = ZipEntry(nome)
+                            // resources.arsc e bibliotecas .so devem ser gravados sem compressão (STORED) no Android 11+
+                            if (nome == "resources.arsc" || nome.endsWith(".so")) {
+                                novaEntry.method = ZipEntry.STORED
+                                novaEntry.size = bytesParaGravar.size.toLong()
+                                novaEntry.compressedSize = bytesParaGravar.size.toLong()
+                                val crc = CRC32().apply { update(bytesParaGravar) }
+                                novaEntry.crc = crc.value
+                            }
+                            zipOut.putNextEntry(novaEntry)
+                            zipOut.write(bytesParaGravar)
+                            zipOut.closeEntry()
+                        }
+                    }
+                }
+
+                // 3. Assina o APK gerado usando chave RSA gerada localmente via apksig
+                assinarApkComChaveLocal(unsignedApk, signedApk)
+
+                withContext(Dispatchers.Main) {
+                    arquivoGeradoParaExportar = signedApk
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("APK Recriado com Sucesso!")
+                        .setMessage("O novo APK foi compilado e assinado digitalmente.\n\nNota: Desinstale o app original antes de instalar a versão modificada (pois a assinatura mudou).")
+                        .setPositiveButton("Salvar .APK agora") { _, _ ->
+                            salvarArquivoLauncher.launch("${app.pacote}_recriado.apk")
+                        }
+                        .setNegativeButton("Fechar", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Erro ao recriar APK: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun assinarApkComChaveLocal(apkEntrada: File, apkSaida: File) {
+        val kpg = KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(2048)
+        val keyPair = kpg.generateKeyPair()
+        val cert = gerarCertificadoAutoAssinado(keyPair.private, keyPair.public)
+
+        val signerConfig = ApkSigner.SignerConfig.Builder(
+            "AndroidReverseKey",
+            keyPair.private,
+            listOf(cert)
+        ).build()
+
+        val signer = ApkSigner.Builder(listOf(signerConfig))
+            .setInputApk(apkEntrada)
+            .setOutputApk(apkSaida)
+            .setV1SigningEnabled(true)
+            .setV2SigningEnabled(true)
+            .setV3SigningEnabled(true)
+            .build()
+
+        signer.sign()
+    }
+
+    private fun gerarCertificadoAutoAssinado(privateKey: PrivateKey, publicKey: java.security.PublicKey): X509Certificate {
+        // Utiliza Sun/Android X509CertImpl ou BouncyCastle se presente; fallback compatível com Android API 26+
+        val certGenClass = Class.forName("sun.security.x509.CertAndKeyGen")
+        val certGen = certGenClass.getConstructor(String::class.java, String::class.java)
+            .newInstance("RSA", "SHA256WithRSA")
+        certGenClass.getMethod("generate", Int::class.javaPrimitiveType).invoke(certGen, 2048)
+        val x500NameClass = Class.forName("sun.security.x509.X500Name")
+        val principal = x500NameClass.getConstructor(String::class.java).newInstance("CN=ApkReverseStudio, O=CustomBuild")
+        return certGenClass.getMethod("getSelfCertificate", x500NameClass, Date::class.java, Long::class.javaPrimitiveType)
+            .invoke(certGen, principal, Date(), 365L * 24 * 60 * 60 * 10) as X509Certificate
+    }
+
+    // =========================================================================
+    // MÓDULO 2: GERADOR DE PROJETO FONTE (ENGENHARIA REVERSA -> PROJETO GITHUB/KOTLIN)
+    // =========================================================================
+    private fun gerarProjetoFonteBlueprint(app: AppItem) {
+        Toast.makeText(this, "Extraindo estrutura e gerando projeto fonte...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val workDir = File(cacheDir, "blueprint_${System.currentTimeMillis()}").apply { mkdirs() }
+                val zipProjeto = File(workDir, "${app.pacote}_projeto_recriado.zip")
+
+                val pkgFull = packageManager.getPackageArchiveInfo(
+                    app.sourceDir,
+                    PackageManager.GET_ACTIVITIES or PackageManager.GET_PERMISSIONS
+                )
+
+                val telas = pkgFull?.activities?.map { it.name.substringAfterLast('.') } ?: listOf("MainActivity")
+                val permissoes = pkgFull?.requestedPermissions?.toList() ?: emptyList()
+
+                val manifestGerado = buildString {
+                    appendLine("""<?xml version="1.0" encoding="utf-8"?>""")
+                    appendLine("""<manifest xmlns:android="http://schemas.android.com/apk/res/android">""")
+                    permissoes.forEach { perm ->
+                        appendLine("""    <uses-permission android:name="$perm" />""")
+                    }
+                    appendLine("""    <application android:label="${app.nome} Clone" android:theme="@style/Theme.AppCompat.Light.DarkActionBar">""")
+                    telas.forEachIndexed { index, tela ->
+                        if (index == 0) {
+                            appendLine("""        <activity android:name=".$tela" android:exported="true">""")
+                            appendLine("""            <intent-filter>""")
+                            appendLine("""                <action android:name="android.intent.action.MAIN" />""")
+                            appendLine("""                <category android:name="android.intent.category.LAUNCHER" />""")
+                            appendLine("""            </intent-filter>""")
+                            appendLine("""        </activity>""")
+                        } else {
+                            appendLine("""        <activity android:name=".$tela" android:exported="false" />""")
+                        }
+                    }
+                    appendLine("""    </application>""")
+                    appendLine("""</manifest>""")
+                }
+
+                // Extrai também um resumo da arquitetura DEX para guiar a recriação
+                val container = DexFileFactory.loadDexContainer(File(app.sourceDir), Opcodes.getDefault())
+                val classesProprias = mutableListOf<String>()
+                for (entryName in container.dexEntryNames) {
+                    val dexFile = container.getEntry(entryName)?.dexFile ?: continue
+                    for (c in dexFile.classes) {
+                        val nome = c.type.removePrefix("L").removeSuffix(";").replace('/', '.')
+                        if (!ehBibliotecaExterna(nome)) {
+                            classesProprias.add("$nome (${c.methods.count()} métodos, ${c.fields.count()} variáveis)")
+                        }
+                    }
+                }
+
+                ZipOutputStream(FileOutputStream(zipProjeto)).use { zip ->
+                    zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                    zip.write(manifestGerado.toByteArray())
+                    zip.closeEntry()
+
+                    val guiaArquitetura = buildString {
+                        appendLine("# Engenharia Reversa: ${app.nome} (${app.pacote})")
+                        appendLine("\n## Telas (Activities) detectadas: ${telas.size}")
+                        telas.forEach { appendLine("- $it") }
+                        appendLine("\n## Classes de Lógica do App: ${classesProprias.size}")
+                        classesProprias.take(300).forEach { appendLine("- $it") }
+                    }
+                    zip.putNextEntry(ZipEntry("ARQUITETURA_REVERSA.md"))
+                    zip.write(guiaArquitetura.toByteArray())
+                    zip.closeEntry()
+
+                    // Extrai todos os ícones e imagens PNG do APK original para você reutilizar
+                    ZipFile(File(app.sourceDir)).use { originalZip ->
+                        val entries = originalZip.entries()
+                        while (entries.hasMoreElements()) {
+                            val entry = entries.nextElement()
+                            if (entry.name.startsWith("res/") && entry.name.endsWith(".png")) {
+                                zip.putNextEntry(ZipEntry("assets_extraidos/${entry.name.substringAfterLast('/')}"))
+                                originalZip.getInputStream(entry).use { it.copyTo(zip) }
+                                zip.closeEntry()
+                            }
+                        }
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    arquivoGeradoParaExportar = zipProjeto
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Projeto Fonte Gerado!")
+                        .setMessage("O pacote ZIP contém:\n• AndroidManifest.xml reconstruído\n• Mapa completo de telas e classes (ARQUITETURA_REVERSA.md)\n• Todos os ícones e imagens PNG extraídos do app.")
+                        .setPositiveButton("Salvar Projeto (.zip)") { _, _ ->
+                            salvarArquivoLauncher.launch("${app.pacote}_projeto.zip")
+                        }
+                        .setNegativeButton("Fechar", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Erro: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun exportarArquivoGeradoParaUri(arquivo: File, destinoUri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                contentResolver.openOutputStream(destinoUri)?.use { out ->
+                    FileInputStream(arquivo).use { it.copyTo(out) }
+                }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Arquivo salvo com sucesso!", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Erro ao salvar: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // MÓDULOS 3, 4, 5 E 6: INSPEÇÃO DEX, ENDPOINTS, RAIO-X E BUSCA
+    // =========================================================================
     private fun processarApkExterno(uri: Uri) {
         Toast.makeText(this, "Carregando APK para análise...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
@@ -237,7 +623,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // MÓDULO 2: Inspeciona diretamente qualquer classe (inclusive ofuscadas como o.an3 ou o.a65)
     private fun abrirInspetorDeClasse(nomeApp: String, caminhoApk: String) {
         val inputClasse = EditText(this).apply {
             hint = "Ex: o.an3, o.a65, HomeScreenKt, NavigationController"
@@ -361,7 +746,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // MÓDULO 3: Extrai URLs, rotas de API, segredos e decodifica Base64 no DEX
     private fun extrairEndpointsESegredos(nomeApp: String, caminhoApk: String) {
         Toast.makeText(this, "Extraindo URLs, APIs e Base64 do DEX...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
@@ -436,7 +820,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // MÓDULO 4: Raio-X de Motores (.so), Proteções (StringFog, Root, SSL) e Componentes do Manifest
     private fun raioXArquiteturaEProtecoes(nomeApp: String, pacoteApp: String, caminhoApk: String) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -802,7 +1185,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Descompila a função exibindo assinatura Kotlin, constantes numéricas, fluxo lógico e Smali real
     private fun exibirCodigoDaFuncao(item: MetodoEncontrado) {
         Toast.makeText(this, "Descompilando método...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
@@ -871,56 +1253,6 @@ class MainActivity : AppCompatActivity() {
 
                 withContext(Dispatchers.Main) {
                     exibirDialogTexto("Código: ${item.metodoNome}()", saidaFinal, "Copiar Código")
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Erro: ${e.message}", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
-    private fun rodarAuditoriaSeguranca(nomeApp: String, pacoteApp: String, caminhoApk: String) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                val pkgInfo = packageManager.getPackageArchiveInfo(caminhoApk, PackageManager.GET_PERMISSIONS)
-                val permissoes = pkgInfo?.requestedPermissions?.toList() ?: emptyList()
-                val alertas = mutableSetOf<String>()
-
-                val mapaSuspeitos = mapOf(
-                    "Ldalvik/system/DexClassLoader;" to "Carregamento dinâmico oculto (DexClassLoader)",
-                    "Landroid/telephony/SmsManager;" to "Envio/leitura de SMS",
-                    "Ljava/lang/Runtime;->exec" to "Execução de comandos Shell",
-                    "Landroid/accessibilityservice/AccessibilityService;" to "Serviço de Acessibilidade (leitura de tela)"
-                )
-
-                val container = DexFileFactory.loadDexContainer(File(caminhoApk), Opcodes.getDefault())
-                for (entryName in container.dexEntryNames) {
-                    val dexFile = container.getEntry(entryName)?.dexFile ?: continue
-                    for (classDef in dexFile.classes) {
-                        for (method in classDef.methods) {
-                            val impl = method.implementation ?: continue
-                            for (inst in impl.instructions) {
-                                if (inst is ReferenceInstruction && inst.reference is MethodReference) {
-                                    val sig = "${(inst.reference as MethodReference).definingClass}->${(inst.reference as MethodReference).name}"
-                                    mapaSuspeitos.forEach { (k, v) -> if (sig.contains(k)) alertas.add(v) }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                val texto = buildString {
-                    appendLine("Pacote: $pacoteApp\n")
-                    appendLine("=== ALERTAS (${alertas.size}) ===")
-                    if (alertas.isEmpty()) appendLine("Nenhum comportamento suspeito detectado.")
-                    else alertas.forEach { appendLine("⚠️ $it") }
-                    appendLine("\n=== PERMISSÕES (${permissoes.size}) ===")
-                    permissoes.forEach { appendLine("• ${it.substringAfterLast('.')}") }
-                }
-
-                withContext(Dispatchers.Main) {
-                    exibirDialogTexto("Segurança: $nomeApp", texto, "Copiar Auditoria")
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {

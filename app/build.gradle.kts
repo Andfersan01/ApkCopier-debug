@@ -20,20 +20,42 @@ android {
             isMinifyEnabled = false
         }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/INDEX.LIST",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE",
+                "META-INF/LICENSE.txt",
+                "META-INF/NOTICE",
+                "META-INF/NOTICE.txt"
+            )
+        }
     }
 }
 
 dependencies {
-    // Suas dependências atuais (dexlib2, baksmali, androidx, etc.)
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.activity:activity-ktx:1.9.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // Motor de Engenharia Reversa DEX / Smali
     implementation("com.android.tools.smali:smali-dexlib2:3.0.5")
     implementation("com.android.tools.smali:smali-baksmali:3.0.5")
 
-    // Assinador oficial de APKs do Google (para gerar APKs instaláveis no Android)
+    // Assinatura digital de APKs modificados e geração de certificado
     implementation("com.android.tools.build:apksig:8.5.0")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
 }

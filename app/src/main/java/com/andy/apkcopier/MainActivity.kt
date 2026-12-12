@@ -15,10 +15,10 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.jf.dexlib2.DexFileFactory
-import org.jf.dexlib2.Opcodes
-import org.jf.dexlib2.iface.instruction.ReferenceInstruction
-import org.jf.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.DexFileFactory
+import com.android.tools.smali.dexlib2.Opcodes
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import java.io.File
 import java.io.FileInputStream
 import java.util.zip.ZipEntry
@@ -56,7 +56,7 @@ class MainActivity : AppCompatActivity() {
                     out.write(relatorioParaExportar.toByteArray())
                 }
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Mapa de funções salvo!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Mapa de funções guardado!", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -83,14 +83,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnApkExterno = Button(this).apply {
-            text = "Analisar arquivo .APK do armazenamento"
+            text = "Analisar ficheiro .APK do armazenamento"
             setOnClickListener {
                 abrirApkExternoLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
             }
         }
 
         val campoBusca = EditText(this).apply {
-            hint = "Buscar app instalado por nome ou pacote..."
+            hint = "Pesquisar app instalada por nome ou pacote..."
         }
 
         val checkSistema = CheckBox(this).apply {
@@ -160,7 +160,7 @@ class MainActivity : AppCompatActivity() {
         val temSplits = !app.splitDirs.isNullOrEmpty()
         val opcoes = arrayOf(
             "Extrair apenas as funções e permissões (dexlib2)",
-            if (temSplits) "Copiar APK completo (.apks)" else "Copiar arquivo .apk"
+            if (temSplits) "Copiar APK completo (.apks)" else "Copiar ficheiro .apk"
         )
 
         AlertDialog.Builder(this)
@@ -179,7 +179,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun mapearApkExterno(uri: Uri) {
-        Toast.makeText(this, "Lendo APK externo...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "A ler APK externo...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val tempFile = File(cacheDir, "temp_audit.apk")
@@ -200,7 +200,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun mapearFuncoesArquivo(nomeApp: String, pacoteApp: String, caminhoApk: String) {
-        Toast.makeText(this, "Mapeando funções...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "A mapear funções...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val pkgInfo = packageManager.getPackageArchiveInfo(
@@ -215,14 +215,14 @@ class MainActivity : AppCompatActivity() {
                 val prefixoPacote = "L" + pacoteApp.replace('.', '/')
 
                 val mapaCategorias = mapOf(
-                    "Landroid/hardware/camera" to "Câmera / Captura de Foto e Vídeo",
+                    "Landroid/hardware/camera" to "Câmara / Captura de Foto e Vídeo",
                     "Landroid/media/AudioRecord" to "Gravação de Microfone",
                     "Landroid/media/MediaPlayer" to "Reprodução de Áudio/Vídeo",
                     "Landroid/location/LocationManager" to "Geolocalização / GPS",
-                    "Landroid/bluetooth/" to "Conexão Bluetooth",
-                    "Landroid/net/wifi/" to "Gerenciamento de Wi-Fi",
-                    "Landroid/database/sqlite/" to "Banco de Dados Local (SQLite)",
-                    "Lokhttp3/" to "Requisições de Internet (OkHttp)",
+                    "Landroid/bluetooth/" to "Ligação Bluetooth",
+                    "Landroid/net/wifi/" to "Gestão de Wi-Fi",
+                    "Landroid/database/sqlite/" to "Base de Dados Local (SQLite)",
+                    "Lokhttp3/" to "Pedidos de Internet (OkHttp)",
                     "Lretrofit2/" to "Consumo de API REST (Retrofit)",
                     "Landroid/webkit/WebView" to "Navegador Embutido (WebView)",
                     "Landroid/app/NotificationManager" to "Notificações Push/Locais"
@@ -232,8 +232,8 @@ class MainActivity : AppCompatActivity() {
                     "Ldalvik/system/DexClassLoader;" to "Carregamento dinâmico de código oculto (DexClassLoader)",
                     "Landroid/telephony/SmsManager;" to "Envio/leitura de SMS",
                     "Ljava/lang/Runtime;->exec" to "Execução de comandos Shell no sistema",
-                    "Landroid/accessibilityservice/AccessibilityService;" to "Serviço de Acessibilidade (pode ler tela/toques)",
-                    "Landroid/media/projection/MediaProjection;" to "Gravação/Captura de tela"
+                    "Landroid/accessibilityservice/AccessibilityService;" to "Serviço de Acessibilidade (pode ler ecrã/toques)",
+                    "Landroid/media/projection/MediaProjection;" to "Gravação/Captura de ecrã"
                 )
 
                 val container = DexFileFactory.loadDexContainer(File(caminhoApk), Opcodes.getDefault())
@@ -282,7 +282,7 @@ class MainActivity : AppCompatActivity() {
 
                     appendLine("\n=== 4. FUNÇÕES INTERNAS DO APP (${funcoesProprias.size}) ===")
                     funcoesProprias.take(80).forEach { appendLine("• $it") }
-                    if (funcoesProprias.size > 80) appendLine("... (+${funcoesProprias.size - 80} funções no arquivo exportado)")
+                    if (funcoesProprias.size > 80) appendLine("... (+${funcoesProprias.size - 80} funções no ficheiro exportado)")
                 }
 
                 relatorioParaExportar = buildString {
@@ -307,7 +307,7 @@ class MainActivity : AppCompatActivity() {
                         .setTitle("Funções: $nomeApp")
                         .setView(scroll)
                         .setPositiveButton("Fechar", null)
-                        .setNeutralButton("Salvar .txt") { _, _ ->
+                        .setNeutralButton("Guardar .txt") { _, _ ->
                             salvarRelatorioLauncher.launch("funcoes_$pacoteApp.txt")
                         }
                         .show()

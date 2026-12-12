@@ -182,7 +182,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle(app.nome)
             .setItems(opcoes) { _, which ->
                 when (which) {
-                    0 -> abrirBuscadorDeFuncoes(app.nome, app.sourceDir)
+                    0 -> abrirBuscadorDeFuncoes(app.nome, app.pacote, app.sourceDir)
                     1 -> {
                         appSelecionadoParaSalvar = app
                         val ext = if (temSplits) ".apks" else ".apk"
@@ -203,15 +203,23 @@ class MainActivity : AppCompatActivity() {
                 contentResolver.openInputStream(uri)?.use { input ->
                     tempFile.outputStream().use { output -> input.copyTo(output) }
                 }
+                val pkgInfo = packageManager.getPackageArchiveInfo(tempFile.absolutePath, 0)
+                val pacoteDetectado = pkgInfo?.packageName ?: ""
+                val nomeDetectado = pkgInfo?.applicationInfo?.let {
+                    it.sourceDir = tempFile.absolutePath
+                    it.publicSourceDir = tempFile.absolutePath
+                    packageManager.getApplicationLabel(it).toString()
+                } ?: "APK Externo"
+
                 withContext(Dispatchers.Main) {
                     AlertDialog.Builder(this@MainActivity)
-                        .setTitle("APK Externo Carregado")
+                        .setTitle("$nomeDetectado ($pacoteDetectado)")
                         .setItems(arrayOf(
                             "Buscar função / moedas e copiar código real",
                             "Detectar motor do jogo / app (Unity, Godot, Nativo)"
                         )) { _, which ->
-                            if (which == 0) abrirBuscadorDeFuncoes("APK Externo", tempFile.absolutePath)
-                            else inspecionarMotorApk("APK Externo", tempFile.absolutePath)
+                            if (which == 0) abrirBuscadorDeFuncoes(nomeDetectado, pacoteDetectado, tempFile.absolutePath)
+                            else inspecionarMotorApk(nomeDetectado, tempFile.absolutePath)
                         }
                         .show()
                 }
@@ -223,7 +231,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Verifica bibliotecas nativas (.so) dentro do APK para identificar Unity, Godot, Unreal, etc.
     private fun inspecionarMotorApk(nomeApp: String, caminhoApk: String) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -256,7 +263,7 @@ class MainActivity : AppCompatActivity() {
 
                 val textoCompleto = buildString {
                     appendLine(diagnostico)
-                    appendLine("\n=== BIBLIOTECAS NATIVAS ENCONTRADAS (${unicas.size}) ===")
+                    appendLine("\n=== BIBLIOTAS NATIVAS ENCONTRADAS (${unicas.size}) ===")
                     if (unicas.isEmpty()) appendLine("Nenhuma biblioteca .so encontrada.")
                     else unicas.forEach { appendLine("• $it") }
                 }
@@ -283,7 +290,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Expande frases naturais em palavras-chave técnicas específicas
     private fun expandirTermosBusca(consulta: String): List<String> {
         val limpa = consulta.lowercase().trim()
         val termos = mutableSetOf(limpa)
@@ -313,7 +319,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Evita palavras genéricas demais como "get", "set", "como", "para"
         val stopWords = setOf("como", "para", "onde", "funciona", "funcionam", "achar", "get", "set")
         limpa.split(" ", "_", "-", "(", ")")
             .filter { it.length > 3 && !stopWords.contains(it) }
@@ -322,36 +327,64 @@ class MainActivity : AppCompatActivity() {
         return termos.toList()
     }
 
-    private fun abrirBuscadorDeFuncoes(nomeApp: String, caminhoApk: String) {
+    private fun abrirBuscadorDeFuncoes(nomeApp: String, pacoteApp: String, caminhoApk: String) {
         val layoutDialog = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 12)
         }
 
         val inputBusca = EditText(this).apply {
-            hint = "Ex: moedas, coin, começar jogo, animações, login..."
+            hint = "Ex: moedas, coin, screen, pro, billing..."
+        }
+
+        val checkApenasApp = CheckBox(this).apply {
+            text = if (pacoteApp.isNotEmpty()) {
+                "Buscar apenas no código do próprio app ($pacoteApp)"
+            } else {
+                "Buscar apenas no código do próprio app (ignorar todos os SDKs externos)"
+            }
+            isChecked = true
+            setPadding(0, 16, 0, 8)
+        }
+
+        val btnListarTodasApp = Button(this).apply {
+            text = "Listar TODAS as funções do próprio app"
         }
 
         val sugestoes = TextView(this).apply {
-            text = "Bibliotecas de anúncios (AppsFlyer, Google Ads, Unity Ads) são filtradas automaticamente."
+            text = "Quando marcado, ignora 100% dos SDKs de anúncios e analisa só o pacote do criador do app."
             textSize = 12f
-            setPadding(0, 12, 0, 0)
+            setPadding(0, 8, 0, 0)
         }
 
         layoutDialog.addView(inputBusca)
+        layoutDialog.addView(checkApenasApp)
+        layoutDialog.addView(btnListarTodasApp)
         layoutDialog.addView(sugestoes)
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Extrair código em $nomeApp")
             .setView(layoutDialog)
             .setPositiveButton("Buscar") { _, _ ->
                 val consulta = inputBusca.text.toString().trim()
                 if (consulta.isNotEmpty()) {
-                    executarBuscaInteligente(caminhoApk, consulta)
+                    executarBuscaInteligente(caminhoApk, pacoteApp, consulta, checkApenasApp.isChecked)
                 }
             }
             .setNegativeButton("Cancelar", null)
-            .show()
+            .create()
+
+        btnListarTodasApp.setOnClickListener {
+            dialog.dismiss()
+            executarBuscaInteligente(caminhoApk, pacoteApp, "*", true)
+        }
+
+        dialog.show()
+    }
+
+    private fun extrairPrefixoBasePacote(pacote: String): String {
+        val partes = pacote.split(".")
+        return if (partes.size >= 2) "${partes[0]}.${partes[1]}" else pacote
     }
 
     private fun ehBibliotecaExterna(nomeClasse: String): Boolean {
@@ -375,6 +408,15 @@ class MainActivity : AppCompatActivity() {
             "com.chartboost.",
             "com.inmobi.",
             "com.adjust.",
+            "com.amazon.",
+            "com.apm.",
+            "com.fyber.",
+            "com.smaato.",
+            "com.pubmatic.",
+            "com.criteo.",
+            "com.verve.",
+            "com.taboola.",
+            "com.outbrain.",
             "coil.",
             "okhttp3.",
             "okio.",
@@ -385,7 +427,6 @@ class MainActivity : AppCompatActivity() {
         )
         if (prefixosIgnorados.any { nomeClasse.startsWith(it) }) return true
 
-        // Filtra também classes ofuscadas do SDK AppsFlyer (ex: AFa1cSDK, AFb1qSDK, AFAdRevenueData)
         val nomeSimples = nomeClasse.substringAfterLast('.')
         if (nomeSimples.startsWith("AF") && (nomeSimples.endsWith("SDK") || nomeSimples.startsWith("AFAd") || nomeSimples.startsWith("AFLogger"))) {
             return true
@@ -394,9 +435,22 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    private fun executarBuscaInteligente(caminhoApk: String, consultaOriginal: String) {
-        val palavrasChave = expandirTermosBusca(consultaOriginal)
-        Toast.makeText(this, "Buscando por: ${palavrasChave.take(5).joinToString(", ")}...", Toast.LENGTH_SHORT).show()
+    private fun executarBuscaInteligente(
+        caminhoApk: String,
+        pacoteApp: String,
+        consultaOriginal: String,
+        apenasCodigoProprio: Boolean
+    ) {
+        val listarTudoProprio = consultaOriginal == "*"
+        val palavrasChave = if (listarTudoProprio) emptyList() else expandirTermosBusca(consultaOriginal)
+        val prefixoBase = extrairPrefixoBasePacote(pacoteApp)
+
+        val msgToast = if (listarTudoProprio) {
+            "Listando funções próprias de $prefixoBase..."
+        } else {
+            "Buscando por: ${palavrasChave.take(5).joinToString(", ")}..."
+        }
+        Toast.makeText(this, msgToast, Toast.LENGTH_SHORT).show()
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -407,16 +461,34 @@ class MainActivity : AppCompatActivity() {
                     val dexFile = container.getEntry(entryName)?.dexFile ?: continue
                     for (classDef in dexFile.classes) {
                         val nomeClasse = classDef.type.removePrefix("L").removeSuffix(";").replace('/', '.')
-                        if (ehBibliotecaExterna(nomeClasse)) continue
+
+                        if (apenasCodigoProprio && prefixoBase.isNotEmpty()) {
+                            if (!nomeClasse.startsWith(prefixoBase)) continue
+                        } else {
+                            if (ehBibliotecaExterna(nomeClasse)) continue
+                        }
 
                         for (method in classDef.methods) {
                             if (method.name.startsWith("<")) continue
-                            var matchMotivo = ""
 
+                            if (listarTudoProprio) {
+                                encontrados.add(
+                                    MetodoEncontrado(
+                                        classeNome = nomeClasse,
+                                        metodoNome = method.name,
+                                        motivoMatch = "Pacote próprio ($prefixoBase)",
+                                        classDef = classDef,
+                                        method = method
+                                    )
+                                )
+                                if (encontrados.size >= 250) break
+                                continue
+                            }
+
+                            var matchMotivo = ""
                             val nomeMetodoLower = method.name.lowercase()
                             val nomeClasseSimplesLower = nomeClasse.substringAfterLast('.').lowercase()
 
-                            // 1. Verifica nome do método ou da classe
                             val termoDireto = palavrasChave.firstOrNull {
                                 nomeMetodoLower.contains(it) || nomeClasseSimplesLower.contains(it)
                             }
@@ -424,7 +496,6 @@ class MainActivity : AppCompatActivity() {
                                 matchMotivo = "Função/Classe: '$termoDireto'"
                             }
 
-                            // 2. Verifica strings, variáveis (campos) ou chamadas internas
                             if (matchMotivo.isEmpty()) {
                                 val impl = method.implementation
                                 if (impl != null) {
@@ -471,20 +542,21 @@ class MainActivity : AppCompatActivity() {
                                     )
                                 )
                             }
-                            if (encontrados.size >= 150) break
+                            if (encontrados.size >= 200) break
                         }
-                        if (encontrados.size >= 150) break
+                        if (encontrados.size >= 250) break
                     }
-                    if (encontrados.size >= 150) break
+                    if (encontrados.size >= 250) break
                 }
 
                 withContext(Dispatchers.Main) {
                     if (encontrados.isEmpty()) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Nada encontrado no código Java/Kotlin para '$consultaOriginal'. Use 'Detectar motor do jogo' para ver se usa Unity/Godot (.so).",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        val dica = if (apenasCodigoProprio) {
+                            "Nada encontrado no pacote '$prefixoBase' para '$consultaOriginal'. Tente usar 'Listar TODAS as funções do próprio app' ou desmarque a opção para buscar em tudo."
+                        } else {
+                            "Nada encontrado para '$consultaOriginal'. Use 'Detectar motor do jogo' para ver se usa Unity/Godot (.so)."
+                        }
+                        Toast.makeText(this@MainActivity, dica, Toast.LENGTH_LONG).show()
                     } else {
                         mostrarListaMetodosEncontrados(encontrados)
                     }
@@ -503,7 +575,7 @@ class MainActivity : AppCompatActivity() {
         }.toTypedArray()
 
         AlertDialog.Builder(this)
-            .setTitle("Funções do App (${lista.size})")
+            .setTitle("Funções Encontradas (${lista.size})")
             .setItems(itens) { _, index ->
                 exibirCodigoDaFuncao(lista[index])
             }
@@ -681,4 +753,4 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-}
+} 

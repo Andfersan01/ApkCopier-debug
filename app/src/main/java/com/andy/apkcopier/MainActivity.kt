@@ -1,6 +1,8 @@
 package com.andy.apkcopier
 
-import android.content.Intent
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -13,15 +15,23 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import com.android.tools.smali.baksmali.Adaptors.ClassDefinition
+import com.android.tools.smali.baksmali.BaksmaliOptions
+import com.android.tools.smali.baksmali.formatter.BaksmaliWriter
 import com.android.tools.smali.dexlib2.DexFileFactory
 import com.android.tools.smali.dexlib2.Opcodes
+import com.android.tools.smali.dexlib2.iface.ClassDef
+import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.StringWriter
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -33,6 +43,14 @@ data class AppItem(
     val isSystem: Boolean
 )
 
+data class MetodoEncontrado(
+    val classeNome: String,
+    val metodoNome: String,
+    val motivoMatch: String,
+    val classDef: ClassDef,
+    val method: Method
+)
+
 class MainActivity : AppCompatActivity() {
 
     private var todosApps: List<AppItem> = emptyList()
@@ -40,7 +58,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var adapter: ArrayAdapter<String>
     private lateinit var statusText: TextView
     private var appSelecionadoParaSalvar: AppItem? = null
-    private var relatorioParaExportar: String = ""
 
     private val salvarArquivoLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*")
@@ -49,25 +66,10 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) copiarApkParaUri(app, uri)
     }
 
-    private val salvarRelatorioLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("text/plain")
-    ) { uri: Uri? ->
-        if (uri != null && relatorioParaExportar.isNotEmpty()) {
-            lifecycleScope.launch(Dispatchers.IO) {
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(relatorioParaExportar.toByteArray())
-                }
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Mapa de funções salvo!", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
     private val abrirApkExternoLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri != null) mapearApkExterno(uri)
+        if (uri != null) processarApkExterno(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,26 +81,26 @@ class MainActivity : AppCompatActivity() {
         }
 
         val titulo = TextView(this).apply {
-            text = "Extrator de APK e Funções"
-            textSize = 22f
+            text = "APK Copier & Extrator de Código"
+            textSize = 21f
             setPadding(0, 0, 0, 8)
         }
 
         statusText = TextView(this).apply {
-            text = "Carregando aplicativos instalados..."
-            textSize = 14f
-            setPadding(0, 0, 0, 16)
+            text = "Carregando aplicativos..."
+            textSize = 13f
+            setPadding(0, 0, 0, 12)
         }
 
         val btnApkExterno = Button(this).apply {
-            text = "Analisar arquivo .APK do armazenamento"
+            text = "Abrir .APK do armazenamento (Extrair Funções)"
             setOnClickListener {
                 abrirApkExternoLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
             }
         }
 
         val campoBusca = EditText(this).apply {
-            hint = "Buscar app instalado por nome ou pacote..."
+            hint = "Buscar app instalado..."
         }
 
         val checkSistema = CheckBox(this).apply {
@@ -130,12 +132,9 @@ class MainActivity : AppCompatActivity() {
                 (incluirSistema || !app.isSystem) &&
                 (app.nome.lowercase().contains(termo) || app.pacote.lowercase().contains(termo))
             }
-            statusText.text = "Apps encontrados: ${appsFiltrados.size} (Toque em um app para copiar o APK)"
+            statusText.text = "Apps: ${appsFiltrados.size} (Toque em um app para buscar funções ou copiar APK)"
             adapter.clear()
-            adapter.addAll(appsFiltrados.map {
-                val tipo = if (!it.splitDirs.isNullOrEmpty()) " [Split APKs]" else " [APK Único]"
-                "${it.nome}$tipo\n${it.pacote}"
-            })
+            adapter.addAll(appsFiltrados.map { "${it.nome}\n${it.pacote}" })
             adapter.notifyDataSetChanged()
         }
 
@@ -172,106 +171,252 @@ class MainActivity : AppCompatActivity() {
     private fun mostrarOpcoesApp(app: AppItem) {
         val temSplits = !app.splitDirs.isNullOrEmpty()
         val opcoes = arrayOf(
-            if (temSplits) "Copiar APK completo (.apks)" else "Copiar arquivo .apk",
-            "Extrair funções e permissões (dexlib2)"
+            "Buscar função / mecânica e copiar código real",
+            if (temSplits) "Copiar arquivo APK completo (.apks)" else "Copiar arquivo .apk",
+            "Auditoria rápida de segurança"
         )
 
         AlertDialog.Builder(this)
             .setTitle(app.nome)
             .setItems(opcoes) { _, which ->
                 when (which) {
-                    0 -> {
+                    0 -> abrirBuscadorDeFuncoes(app.nome, app.sourceDir)
+                    1 -> {
                         appSelecionadoParaSalvar = app
                         val ext = if (temSplits) ".apks" else ".apk"
                         salvarArquivoLauncher.launch("${app.pacote}$ext")
                     }
-                    1 -> mapearFuncoesArquivo(app.nome, app.pacote, app.sourceDir)
+                    2 -> rodarAuditoriaSeguranca(app.nome, app.pacote, app.sourceDir)
                 }
             }
             .show()
     }
 
-    private fun mapearApkExterno(uri: Uri) {
-        Toast.makeText(this, "Lendo APK externo...", Toast.LENGTH_SHORT).show()
+    private fun processarApkExterno(uri: Uri) {
+        Toast.makeText(this, "Lendo APK...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val tempFile = File(cacheDir, "temp_audit.apk")
+                val tempFile = File(cacheDir, "temp_inspect.apk")
                 contentResolver.openInputStream(uri)?.use { input ->
                     tempFile.outputStream().use { output -> input.copyTo(output) }
                 }
-                val pkgInfo = packageManager.getPackageArchiveInfo(tempFile.absolutePath, 0)
-                val pacote = pkgInfo?.packageName ?: "apk.externo"
                 withContext(Dispatchers.Main) {
-                    mapearFuncoesArquivo("APK Externo", pacote, tempFile.absolutePath)
+                    abrirBuscadorDeFuncoes("APK Externo", tempFile.absolutePath)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Erro ao abrir APK: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "Erro: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
 
-    private fun mapearFuncoesArquivo(nomeApp: String, pacoteApp: String, caminhoApk: String) {
-        Toast.makeText(this, "Mapeando funções...", Toast.LENGTH_SHORT).show()
+    // Expande frases naturais em palavras-chave técnicas de código Android
+    private fun expandirTermosBusca(consulta: String): List<String> {
+        val limpa = consulta.lowercase().trim()
+        val termos = mutableSetOf(limpa)
+
+        val dicionarioSemantico = mapOf(
+            listOf("anima", "animacao", "animações", "movimento", "sprite", "transicao") to
+                listOf("animation", "animator", "objectanimator", "valueanimator", "lottie", "transition", "interpolate", "keyframe", "sprite", "tween"),
+            listOf("comecar", "começar", "iniciar", "jogar", "start", "play") to
+                listOf("start", "play", "begin", "launch", "init", "startgame", "playgame", "onplay", "jogar", "comecar"),
+            listOf("clique", "botao", "botão", "onclick", "toque", "touch") to
+                listOf("onclick", "ontouch", "setonclicklistener", "performclick", "tap", "button"),
+            listOf("login", "entrar", "conta", "senha", "autenticar") to
+                listOf("login", "signin", "auth", "authenticate", "password", "token", "oauth"),
+            listOf("som", "audio", "áudio", "musica", "música", "efeito") to
+                listOf("mediaplayer", "soundpool", "audiotrack", "audio", "sound", "music", "sfx"),
+            listOf("salvar", "carregar", "progresso", "save", "load") to
+                listOf("save", "load", "sharedpreferences", "sqlite", "write", "read", "storage"),
+            listOf("fase", "nivel", "nível", "mapa", "cena") to
+                listOf("level", "stage", "scene", "map", "world", "loadlevel")
+        )
+
+        for ((gatilhos, equivalentes) in dicionarioSemantico) {
+            if (gatilhos.any { limpa.contains(it) }) {
+                termos.addAll(equivalentes)
+            }
+        }
+
+        // Também quebra palavras individuais maiores que 3 letras
+        limpa.split(" ", "_", "-", "(", ")").filter { it.length > 3 }.forEach { termos.add(it) }
+        return termos.toList()
+    }
+
+    private fun abrirBuscadorDeFuncoes(nomeApp: String, caminhoApk: String) {
+        val layoutDialog = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 12)
+        }
+
+        val inputBusca = EditText(this).apply {
+            hint = "Ex: começar jogo, animações, onClick, login..."
+        }
+
+        val sugestoes = TextView(this).apply {
+            text = "Dica: Você pode digitar o nome da função (start, onClick) ou o que ela faz (como animações funcionam)."
+            textSize = 12f
+            setPadding(0, 12, 0, 0)
+        }
+
+        layoutDialog.addView(inputBusca)
+        layoutDialog.addView(sugestoes)
+
+        AlertDialog.Builder(this)
+            .setTitle("Extrair código em $nomeApp")
+            .setView(layoutDialog)
+            .setPositiveButton("Buscar") { _, _ ->
+                val consulta = inputBusca.text.toString().trim()
+                if (consulta.isNotEmpty()) {
+                    executarBuscaInteligente(nomeApp, caminhoApk, consulta)
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun executarBuscaInteligente(nomeApp: String, caminhoApk: String, consultaOriginal: String) {
+        val palavrasChave = expandirTermosBusca(consultaOriginal)
+        Toast.makeText(this, "Buscando por: ${palavrasChave.take(4).joinToString(", ")}...", Toast.LENGTH_SHORT).show()
+
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val pkgInfo = packageManager.getPackageArchiveInfo(
-                    caminhoApk, PackageManager.GET_PERMISSIONS
-                )
-                val permissoes = pkgInfo?.requestedPermissions?.toList() ?: emptyList()
-
-                val recursosDetectados = mutableSetOf<String>()
-                val alertasSeguranca = mutableSetOf<String>()
-                val funcoesProprias = mutableSetOf<String>()
-
-                val prefixoPacote = "L" + pacoteApp.replace('.', '/')
-
-                val mapaCategorias = mapOf(
-                    "Landroid/hardware/camera" to "Câmera / Captura de Foto e Vídeo",
-                    "Landroid/media/AudioRecord" to "Gravação de Microfone",
-                    "Landroid/media/MediaPlayer" to "Reprodução de Áudio/Vídeo",
-                    "Landroid/location/LocationManager" to "Geolocalização / GPS",
-                    "Landroid/bluetooth/" to "Conexão Bluetooth",
-                    "Landroid/net/wifi/" to "Gerenciamento de Wi-Fi",
-                    "Landroid/database/sqlite/" to "Banco de Dados Local (SQLite)",
-                    "Lokhttp3/" to "Requisições de Internet (OkHttp)",
-                    "Lretrofit2/" to "Consumo de API REST (Retrofit)",
-                    "Landroid/webkit/WebView" to "Navegador Embutido (WebView)",
-                    "Landroid/app/NotificationManager" to "Notificações Push/Locais"
-                )
-
-                val mapaSuspeitos = mapOf(
-                    "Ldalvik/system/DexClassLoader;" to "Carregamento dinâmico de código oculto (DexClassLoader)",
-                    "Landroid/telephony/SmsManager;" to "Envio/leitura de SMS",
-                    "Ljava/lang/Runtime;->exec" to "Execução de comandos Shell no sistema",
-                    "Landroid/accessibilityservice/AccessibilityService;" to "Serviço de Acessibilidade (pode ler tela/toques)",
-                    "Landroid/media/projection/MediaProjection;" to "Gravação/Captura de tela"
-                )
-
+                val encontrados = mutableListOf<MetodoEncontrado>()
                 val container = DexFileFactory.loadDexContainer(File(caminhoApk), Opcodes.getDefault())
+
                 for (entryName in container.dexEntryNames) {
                     val dexFile = container.getEntry(entryName)?.dexFile ?: continue
                     for (classDef in dexFile.classes) {
-                        val ehClasseDoApp = classDef.type.startsWith(prefixoPacote)
+                        val nomeClasse = classDef.type.removePrefix("L").removeSuffix(";").replace('/', '.')
+                        if (nomeClasse.startsWith("android.") ||
+                            nomeClasse.startsWith("androidx.") ||
+                            nomeClasse.startsWith("kotlin.") ||
+                            nomeClasse.startsWith("kotlinx.") ||
+                            nomeClasse.startsWith("com.google.android.gms.")
+                        ) {
+                            continue
+                        }
 
                         for (method in classDef.methods) {
-                            if (ehClasseDoApp && !method.name.startsWith("<") && method.name.length > 2) {
-                                val nomeLimpoClass = classDef.type.substringAfterLast('/').removeSuffix(";")
-                                funcoesProprias.add("$nomeLimpoClass -> ${method.name}()")
+                            if (method.name.startsWith("<")) continue
+                            var matchMotivo = ""
+
+                            val nomeMetodoLower = method.name.lowercase()
+                            val nomeClasseLower = nomeClasse.lowercase()
+
+                            // 1. Verifica nome do método ou da classe
+                            val termoDireto = palavrasChave.firstOrNull {
+                                nomeMetodoLower.contains(it) || nomeClasseLower.substringAfterLast('.').contains(it)
+                            }
+                            if (termoDireto != null) {
+                                matchMotivo = "Função/Classe: '$termoDireto'"
                             }
 
-                            val impl = method.implementation ?: continue
-                            for (inst in impl.instructions) {
-                                if (inst is ReferenceInstruction && inst.reference is MethodReference) {
-                                    val ref = inst.reference as MethodReference
-                                    val assinatura = "${ref.definingClass}->${ref.name}"
-
-                                    mapaCategorias.forEach { (chave, descricao) ->
-                                        if (assinatura.contains(chave)) recursosDetectados.add(descricao)
+                            // 2. Verifica strings ou chamadas de API internas da função
+                            if (matchMotivo.isEmpty()) {
+                                val impl = method.implementation
+                                if (impl != null) {
+                                    for (inst in impl.instructions) {
+                                        if (inst is ReferenceInstruction) {
+                                            when (val ref = inst.reference) {
+                                                is StringReference -> {
+                                                    val s = ref.string
+                                                    if (palavrasChave.any { s.lowercase().contains(it) }) {
+                                                        matchMotivo = "Texto: \"${s.take(30)}\""
+                                                        break
+                                                    }
+                                                }
+                                                is MethodReference -> {
+                                                    val chamada = "${ref.definingClass}->${ref.name}".lowercase()
+                                                    val termoApi = palavrasChave.firstOrNull { chamada.contains(it) }
+                                                    if (termoApi != null) {
+                                                        matchMotivo = "Usa API: ${ref.definingClass.substringAfterLast('/').removeSuffix(";")}.${ref.name}()"
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
-                                    mapaSuspeitos.forEach { (chave, alerta) ->
-                                        if (assinatura.contains(chave)) alertasSeguranca.add(alerta)
+                                }
+                            }
+
+                            if (matchMotivo.isNotEmpty()) {
+                                encontrados.add(
+                                    MetodoEncontrado(
+                                        classeNome = nomeClasse,
+                                        metodoNome = method.name,
+                                        motivoMatch = matchMotivo,
+                                        classDef = classDef,
+                                        method = method
+                                    )
+                                )
+                            }
+                            if (encontrados.size >= 120) break
+                        }
+                        if (encontrados.size >= 120) break
+                    }
+                    if (encontrados.size >= 120) break
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (encontrados.isEmpty()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Nenhuma função Java/Kotlin encontrada para '$consultaOriginal'. (Se for jogo Unity/Godot, a lógica fica nos arquivos .so)",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        mostrarListaMetodosEncontrados(encontrados)
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Erro na busca: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun mostrarListaMetodosEncontrados(lista: List<MetodoEncontrado>) {
+        val itens = lista.map {
+            "${it.metodoNome}()  [${it.motivoMatch}]\nClasse: ${it.classeNome.substringAfterLast('.')}"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Funções encontradas (${lista.size})")
+            .setItems(itens) { _, index ->
+                exibirCodigoDaFuncao(lista[index])
+            }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    // Gera tanto o resumo legível (fluxo lógico) quanto o código Smali completo da função
+    private fun exibirCodigoDaFuncao(item: MetodoEncontrado) {
+        Toast.makeText(this, "Extraindo código...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                // 1. Extrai fluxo lógico (chamadas, campos alterados e textos usados na função)
+                val resumoLogico = buildString {
+                    appendLine("// === RESUMO DO QUE ESTA FUNÇÃO FAZ ===")
+                    val impl = item.method.implementation
+                    if (impl == null) {
+                        appendLine("// Método abstrato ou nativo (sem corpo DEX)")
+                    } else {
+                        for (inst in impl.instructions) {
+                            if (inst is ReferenceInstruction) {
+                                when (val ref = inst.reference) {
+                                    is MethodReference -> {
+                                        val cls = ref.definingClass.substringAfterLast('/').removeSuffix(";")
+                                        appendLine("chama -> $cls.${ref.name}()")
+                                    }
+                                    is FieldReference -> {
+                                        val cls = ref.definingClass.substringAfterLast('/').removeSuffix(";")
+                                        appendLine("acessa variável -> $cls.${ref.name}")
+                                    }
+                                    is StringReference -> {
+                                        appendLine("usa texto -> \"${ref.string}\"")
                                     }
                                 }
                             }
@@ -279,50 +424,109 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                val resultado = buildString {
-                    appendLine("APP: $nomeApp ($pacoteApp)\n")
+                // 2. Descompila o código Smali real via baksmali
+                val stringWriter = StringWriter()
+                val options = BaksmaliOptions()
+                val classDefinition = ClassDefinition(options, item.classDef)
+                val writer = BaksmaliWriter(stringWriter)
+                classDefinition.writeTo(writer)
+                writer.flush()
 
-                    appendLine("=== 1. ALERTAS DE SEGURANÇA (${alertasSeguranca.size}) ===")
-                    if (alertasSeguranca.isEmpty()) appendLine("Nenhum comportamento suspeito encontrado.")
-                    else alertasSeguranca.forEach { appendLine("⚠️ $it") }
+                val codigoCompletoClasse = stringWriter.toString()
+                val blocos = codigoCompletoClasse.split(".method ")
+                val blocoMetodo = blocos.firstOrNull {
+                    it.contains(" ${item.metodoNome}(")
+                }?.let { ".method $it" } ?: codigoCompletoClasse
 
-                    appendLine("\n=== 2. RECURSOS E MÓDULOS DETECTADOS ===")
-                    if (recursosDetectados.isEmpty()) appendLine("Apenas interface básica.")
-                    else recursosDetectados.forEach { appendLine("• $it") }
-
-                    appendLine("\n=== 3. PERMISSÕES EXIGIDAS (${permissoes.size}) ===")
-                    permissoes.forEach { appendLine("• ${it.substringAfterLast('.')}") }
-
-                    appendLine("\n=== 4. FUNÇÕES INTERNAS DO APP (${funcoesProprias.size}) ===")
-                    funcoesProprias.take(80).forEach { appendLine("• $it") }
-                    if (funcoesProprias.size > 80) appendLine("... (+${funcoesProprias.size - 80} funções no arquivo exportado)")
-                }
-
-                relatorioParaExportar = buildString {
-                    appendLine("MAPA COMPLETO DE FUNÇÕES: $nomeApp ($pacoteApp)\n")
-                    appendLine("ALERTAS:\n${alertasSeguranca.joinToString("\n")}\n")
-                    appendLine("RECURSOS:\n${recursosDetectados.joinToString("\n")}\n")
-                    appendLine("PERMISSÕES:\n${permissoes.joinToString("\n")}\n")
-                    appendLine("TODAS AS FUNÇÕES (${funcoesProprias.size}):")
-                    funcoesProprias.forEach { appendLine(it) }
+                val saidaFinal = buildString {
+                    appendLine("// Classe completa: ${item.classeNome}")
+                    appendLine("// Método: ${item.metodoNome}()")
+                    appendLine("// Encontrado por: ${item.motivoMatch}\n")
+                    appendLine(resumoLogico)
+                    appendLine("\n// === CÓDIGO REAL (BYTECODE SMALI) ===")
+                    appendLine(blocoMetodo)
                 }
 
                 withContext(Dispatchers.Main) {
                     val scroll = ScrollView(this@MainActivity)
                     val tv = TextView(this@MainActivity).apply {
-                        text = resultado
+                        text = saidaFinal
+                        textSize = 12f
                         setPadding(32, 32, 32, 32)
                         setTextIsSelectable(true)
                     }
                     scroll.addView(tv)
 
                     AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Funções: $nomeApp")
+                        .setTitle("Código: ${item.metodoNome}()")
+                        .setView(scroll)
+                        .setPositiveButton("Copiar Tudo") { _, _ ->
+                            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("CodigoFuncao", saidaFinal))
+                            Toast.makeText(this@MainActivity, "Código real copiado!", Toast.LENGTH_SHORT).show()
+                        }
+                        .setNegativeButton("Fechar", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Erro: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun rodarAuditoriaSeguranca(nomeApp: String, pacoteApp: String, caminhoApk: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val pkgInfo = packageManager.getPackageArchiveInfo(caminhoApk, PackageManager.GET_PERMISSIONS)
+                val permissoes = pkgInfo?.requestedPermissions?.toList() ?: emptyList()
+                val alertas = mutableSetOf<String>()
+
+                val mapaSuspeitos = mapOf(
+                    "Ldalvik/system/DexClassLoader;" to "Carregamento dinâmico oculto (DexClassLoader)",
+                    "Landroid/telephony/SmsManager;" to "Envio/leitura de SMS",
+                    "Ljava/lang/Runtime;->exec" to "Execução de comandos Shell",
+                    "Landroid/accessibilityservice/AccessibilityService;" to "Serviço de Acessibilidade (leitura de tela)"
+                )
+
+                val container = DexFileFactory.loadDexContainer(File(caminhoApk), Opcodes.getDefault())
+                for (entryName in container.dexEntryNames) {
+                    val dexFile = container.getEntry(entryName)?.dexFile ?: continue
+                    for (classDef in dexFile.classes) {
+                        for (method in classDef.methods) {
+                            val impl = method.implementation ?: continue
+                            for (inst in impl.instructions) {
+                                if (inst is ReferenceInstruction && inst.reference is MethodReference) {
+                                    val sig = "${(inst.reference as MethodReference).definingClass}->${(inst.reference as MethodReference).name}"
+                                    mapaSuspeitos.forEach { (k, v) -> if (sig.contains(k)) alertas.add(v) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val texto = buildString {
+                    appendLine("Pacote: $pacoteApp\n")
+                    appendLine("=== ALERTAS (${alertas.size}) ===")
+                    if (alertas.isEmpty()) appendLine("Nenhum comportamento suspeito detectado.")
+                    else alertas.forEach { appendLine("⚠️ $it") }
+                    appendLine("\n=== PERMISSÕES (${permissoes.size}) ===")
+                    permissoes.forEach { appendLine("• ${it.substringAfterLast('.')}") }
+                }
+
+                withContext(Dispatchers.Main) {
+                    val scroll = ScrollView(this@MainActivity)
+                    val tv = TextView(this@MainActivity).apply {
+                        text = texto
+                        setPadding(32, 32, 32, 32)
+                        setTextIsSelectable(true)
+                    }
+                    scroll.addView(tv)
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Segurança: $nomeApp")
                         .setView(scroll)
                         .setPositiveButton("Fechar", null)
-                        .setNeutralButton("Salvar .txt") { _, _ ->
-                            salvarRelatorioLauncher.launch("funcoes_$pacoteApp.txt")
-                        }
                         .show()
                 }
             } catch (e: Exception) {

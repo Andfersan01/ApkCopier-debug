@@ -23,13 +23,17 @@ import com.android.tools.smali.baksmali.formatter.BaksmaliWriter
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.DexFileFactory
 import com.android.tools.smali.dexlib2.Opcodes
+import com.android.tools.smali.dexlib2.base.reference.BaseStringReference
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction21c
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c
 import com.android.tools.smali.dexlib2.rewriter.DexRewriter
 import com.android.tools.smali.dexlib2.rewriter.Rewriter
 import com.android.tools.smali.dexlib2.rewriter.RewriterModule
@@ -339,27 +343,24 @@ class MainActivity : AppCompatActivity() {
                 if (substituicoesStrings.isNotEmpty()) {
                     val container = DexFileFactory.loadDexContainer(File(app.sourceDir), Opcodes.getDefault())
                     val rewriter = DexRewriter(object : RewriterModule() {
-                        override fun getStringReferenceRewriter(rewriters: Rewriters): Rewriter<StringReference> {
-                            return Rewriter { ref ->
-                                var valor = ref.string
-                                substituicoesStrings.forEach { (de, para) ->
-                                    if (valor.contains(de)) {
-                                        valor = valor.replace(de, para)
+                        override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> {
+                            return Rewriter { inst ->
+                                if (inst is Instruction21c && inst.reference is StringReference) {
+                                    val orig = (inst.reference as StringReference).string
+                                    var valor = orig
+                                    substituicoesStrings.forEach { (de, para) ->
+                                        if (valor.contains(de)) {
+                                            valor = valor.replace(de, para)
+                                        }
+                                    }
+                                    if (valor != orig) {
+                                        val novaRef = object : BaseStringReference() {
+                                            override fun getString(): String = valor
+                                        }
+                                        return@Rewriter ImmutableInstruction21c(inst.opcode, inst.registerA, novaRef)
                                     }
                                 }
-                                if (valor == ref.string) ref else object : StringReference {
-                                    override fun getString(): String = valor
-                                    override fun compareTo(other: CharSequence): Int = valor.compareTo(other.toString())
-                                    override fun length(): Int = valor.length
-                                    override fun get(index: Int): Char = valor[index]
-                                    override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
-                                        valor.subSequence(startIndex, endIndex)
-                                    override fun equals(other: Any?): Boolean =
-                                        (other is StringReference && valor == other.string) || valor == other
-                                    override fun hashCode(): Int = valor.hashCode()
-                                    override fun toString(): String = valor
-                                    override fun validateReference() {}
-                                }
+                                rewriters.instructionRewriter.rewrite(inst)
                             }
                         }
                     })

@@ -5,8 +5,10 @@
 
     <application
         android:allowBackup="true"
-        android:label="APK Copier &amp; Funções"
-        android:theme="@style/Theme.Material3.Dark.NoActionBar">
+        android:label="APK Reverse Studio"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AppCompat.NoActionBar">
+
         <activity
             android:name=".MainActivity"
             android:exported="true">
@@ -15,6 +17,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
     </application>
 
 </manifest>

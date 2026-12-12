@@ -1,5 +1,6 @@
 package com.andy.apkcopier
 
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -12,13 +13,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import com.android.tools.smali.dexlib2.DexFileFactory
 import com.android.tools.smali.dexlib2.Opcodes
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.util.zip.ZipEntry
@@ -37,6 +38,7 @@ class MainActivity : AppCompatActivity() {
     private var todosApps: List<AppItem> = emptyList()
     private var appsFiltrados: List<AppItem> = emptyList()
     private lateinit var adapter: ArrayAdapter<String>
+    private lateinit var statusText: TextView
     private var appSelecionadoParaSalvar: AppItem? = null
     private var relatorioParaExportar: String = ""
 
@@ -56,7 +58,7 @@ class MainActivity : AppCompatActivity() {
                     out.write(relatorioParaExportar.toByteArray())
                 }
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Mapa de funções guardado!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Mapa de funções salvo!", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -79,18 +81,24 @@ class MainActivity : AppCompatActivity() {
         val titulo = TextView(this).apply {
             text = "Extrator de APK e Funções"
             textSize = 22f
+            setPadding(0, 0, 0, 8)
+        }
+
+        statusText = TextView(this).apply {
+            text = "Carregando aplicativos instalados..."
+            textSize = 14f
             setPadding(0, 0, 0, 16)
         }
 
         val btnApkExterno = Button(this).apply {
-            text = "Analisar ficheiro .APK do armazenamento"
+            text = "Analisar arquivo .APK do armazenamento"
             setOnClickListener {
                 abrirApkExternoLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
             }
         }
 
         val campoBusca = EditText(this).apply {
-            hint = "Pesquisar app instalada por nome ou pacote..."
+            hint = "Buscar app instalado por nome ou pacote..."
         }
 
         val checkSistema = CheckBox(this).apply {
@@ -105,6 +113,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         layout.addView(titulo)
+        layout.addView(statusText)
         layout.addView(btnApkExterno)
         layout.addView(campoBusca)
         layout.addView(checkSistema)
@@ -121,8 +130,12 @@ class MainActivity : AppCompatActivity() {
                 (incluirSistema || !app.isSystem) &&
                 (app.nome.lowercase().contains(termo) || app.pacote.lowercase().contains(termo))
             }
+            statusText.text = "Apps encontrados: ${appsFiltrados.size} (Toque em um app para copiar o APK)"
             adapter.clear()
-            adapter.addAll(appsFiltrados.map { "${it.nome}\n${it.pacote}" })
+            adapter.addAll(appsFiltrados.map {
+                val tipo = if (!it.splitDirs.isNullOrEmpty()) " [Split APKs]" else " [APK Único]"
+                "${it.nome}$tipo\n${it.pacote}"
+            })
             adapter.notifyDataSetChanged()
         }
 
@@ -159,27 +172,27 @@ class MainActivity : AppCompatActivity() {
     private fun mostrarOpcoesApp(app: AppItem) {
         val temSplits = !app.splitDirs.isNullOrEmpty()
         val opcoes = arrayOf(
-            "Extrair apenas as funções e permissões (dexlib2)",
-            if (temSplits) "Copiar APK completo (.apks)" else "Copiar ficheiro .apk"
+            if (temSplits) "Copiar APK completo (.apks)" else "Copiar arquivo .apk",
+            "Extrair funções e permissões (dexlib2)"
         )
 
         AlertDialog.Builder(this)
             .setTitle(app.nome)
             .setItems(opcoes) { _, which ->
                 when (which) {
-                    0 -> mapearFuncoesArquivo(app.nome, app.pacote, app.sourceDir)
-                    1 -> {
+                    0 -> {
                         appSelecionadoParaSalvar = app
                         val ext = if (temSplits) ".apks" else ".apk"
                         salvarArquivoLauncher.launch("${app.pacote}$ext")
                     }
+                    1 -> mapearFuncoesArquivo(app.nome, app.pacote, app.sourceDir)
                 }
             }
             .show()
     }
 
     private fun mapearApkExterno(uri: Uri) {
-        Toast.makeText(this, "A ler APK externo...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Lendo APK externo...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val tempFile = File(cacheDir, "temp_audit.apk")
@@ -200,7 +213,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun mapearFuncoesArquivo(nomeApp: String, pacoteApp: String, caminhoApk: String) {
-        Toast.makeText(this, "A mapear funções...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Mapeando funções...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val pkgInfo = packageManager.getPackageArchiveInfo(
@@ -215,14 +228,14 @@ class MainActivity : AppCompatActivity() {
                 val prefixoPacote = "L" + pacoteApp.replace('.', '/')
 
                 val mapaCategorias = mapOf(
-                    "Landroid/hardware/camera" to "Câmara / Captura de Foto e Vídeo",
+                    "Landroid/hardware/camera" to "Câmera / Captura de Foto e Vídeo",
                     "Landroid/media/AudioRecord" to "Gravação de Microfone",
                     "Landroid/media/MediaPlayer" to "Reprodução de Áudio/Vídeo",
                     "Landroid/location/LocationManager" to "Geolocalização / GPS",
-                    "Landroid/bluetooth/" to "Ligação Bluetooth",
-                    "Landroid/net/wifi/" to "Gestão de Wi-Fi",
-                    "Landroid/database/sqlite/" to "Base de Dados Local (SQLite)",
-                    "Lokhttp3/" to "Pedidos de Internet (OkHttp)",
+                    "Landroid/bluetooth/" to "Conexão Bluetooth",
+                    "Landroid/net/wifi/" to "Gerenciamento de Wi-Fi",
+                    "Landroid/database/sqlite/" to "Banco de Dados Local (SQLite)",
+                    "Lokhttp3/" to "Requisições de Internet (OkHttp)",
                     "Lretrofit2/" to "Consumo de API REST (Retrofit)",
                     "Landroid/webkit/WebView" to "Navegador Embutido (WebView)",
                     "Landroid/app/NotificationManager" to "Notificações Push/Locais"
@@ -232,8 +245,8 @@ class MainActivity : AppCompatActivity() {
                     "Ldalvik/system/DexClassLoader;" to "Carregamento dinâmico de código oculto (DexClassLoader)",
                     "Landroid/telephony/SmsManager;" to "Envio/leitura de SMS",
                     "Ljava/lang/Runtime;->exec" to "Execução de comandos Shell no sistema",
-                    "Landroid/accessibilityservice/AccessibilityService;" to "Serviço de Acessibilidade (pode ler ecrã/toques)",
-                    "Landroid/media/projection/MediaProjection;" to "Gravação/Captura de ecrã"
+                    "Landroid/accessibilityservice/AccessibilityService;" to "Serviço de Acessibilidade (pode ler tela/toques)",
+                    "Landroid/media/projection/MediaProjection;" to "Gravação/Captura de tela"
                 )
 
                 val container = DexFileFactory.loadDexContainer(File(caminhoApk), Opcodes.getDefault())
@@ -282,7 +295,7 @@ class MainActivity : AppCompatActivity() {
 
                     appendLine("\n=== 4. FUNÇÕES INTERNAS DO APP (${funcoesProprias.size}) ===")
                     funcoesProprias.take(80).forEach { appendLine("• $it") }
-                    if (funcoesProprias.size > 80) appendLine("... (+${funcoesProprias.size - 80} funções no ficheiro exportado)")
+                    if (funcoesProprias.size > 80) appendLine("... (+${funcoesProprias.size - 80} funções no arquivo exportado)")
                 }
 
                 relatorioParaExportar = buildString {
@@ -307,7 +320,7 @@ class MainActivity : AppCompatActivity() {
                         .setTitle("Funções: $nomeApp")
                         .setView(scroll)
                         .setPositiveButton("Fechar", null)
-                        .setNeutralButton("Guardar .txt") { _, _ ->
+                        .setNeutralButton("Salvar .txt") { _, _ ->
                             salvarRelatorioLauncher.launch("funcoes_$pacoteApp.txt")
                         }
                         .show()
@@ -339,7 +352,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "APK copiado!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "APK copiado com sucesso!", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {

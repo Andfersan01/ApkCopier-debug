@@ -37,6 +37,10 @@ import com.android.tools.smali.dexlib2.rewriter.Rewriters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -44,13 +48,13 @@ import java.io.StringWriter
 import java.math.BigInteger
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.cert.X509Certificate
 import java.util.Date
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
-import javax.security.auth.x500.X500Principal
 
 data class AppItem(
     val nome: String,
@@ -331,7 +335,6 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 }
 
-                // 1. Se houver substituições de texto/URLs, reescreve o classes.dex via DexRewriter
                 val dexModificados = mutableMapOf<String, File>()
                 if (substituicoesStrings.isNotEmpty()) {
                     val container = DexFileFactory.loadDexContainer(File(app.sourceDir), Opcodes.getDefault())
@@ -370,7 +373,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 2. Reconstrói o arquivo ZIP do APK removendo assinaturas antigas (META-INF/)
                 ZipFile(File(app.sourceDir)).use { zipIn ->
                     ZipOutputStream(FileOutputStream(unsignedApk)).use { zipOut ->
                         val entries = zipIn.entries()
@@ -378,7 +380,6 @@ class MainActivity : AppCompatActivity() {
                             val entry = entries.nextElement()
                             val nome = entry.name
 
-                            // Ignora assinatura antiga para assinar novamente
                             if (nome.startsWith("META-INF/") &&
                                 (nome.endsWith(".SF") || nome.endsWith(".RSA") || nome.endsWith(".DSA") || nome == "META-INF/MANIFEST.MF")
                             ) {
@@ -393,7 +394,6 @@ class MainActivity : AppCompatActivity() {
                             }
 
                             val novaEntry = ZipEntry(nome)
-                            // resources.arsc e bibliotecas .so devem ser gravados sem compressão (STORED) no Android 11+
                             if (nome == "resources.arsc" || nome.endsWith(".so")) {
                                 novaEntry.method = ZipEntry.STORED
                                 novaEntry.size = bytesParaGravar.size.toLong()
@@ -408,7 +408,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 3. Assina o APK gerado usando chave RSA gerada localmente via apksig
                 assinarApkComChaveLocal(unsignedApk, signedApk)
 
                 withContext(Dispatchers.Main) {
@@ -453,16 +452,23 @@ class MainActivity : AppCompatActivity() {
         signer.sign()
     }
 
-    private fun gerarCertificadoAutoAssinado(privateKey: PrivateKey, publicKey: java.security.PublicKey): X509Certificate {
-        // Utiliza Sun/Android X509CertImpl ou BouncyCastle se presente; fallback compatível com Android API 26+
-        val certGenClass = Class.forName("sun.security.x509.CertAndKeyGen")
-        val certGen = certGenClass.getConstructor(String::class.java, String::class.java)
-            .newInstance("RSA", "SHA256WithRSA")
-        certGenClass.getMethod("generate", Int::class.javaPrimitiveType).invoke(certGen, 2048)
-        val x500NameClass = Class.forName("sun.security.x509.X500Name")
-        val principal = x500NameClass.getConstructor(String::class.java).newInstance("CN=ApkReverseStudio, O=CustomBuild")
-        return certGenClass.getMethod("getSelfCertificate", x500NameClass, Date::class.java, Long::class.javaPrimitiveType)
-            .invoke(certGen, principal, Date(), 365L * 24 * 60 * 60 * 10) as X509Certificate
+    private fun gerarCertificadoAutoAssinado(privateKey: PrivateKey, publicKey: PublicKey): X509Certificate {
+        val issuer = X500Name("CN=ApkReverseStudio, O=CustomBuild, C=BR")
+        val serial = BigInteger.valueOf(System.currentTimeMillis())
+        val notBefore = Date(System.currentTimeMillis() - 1000L * 60 * 60 * 24)
+        val notAfter = Date(System.currentTimeMillis() + 1000L * 60 * 60 * 24 * 365 * 25)
+
+        val certBuilder = JcaX509v3CertificateBuilder(
+            issuer,
+            serial,
+            notBefore,
+            notAfter,
+            issuer,
+            publicKey
+        )
+        val signer = JcaContentSignerBuilder("SHA256WithRSA").build(privateKey)
+        val holder = certBuilder.build(signer)
+        return JcaX509CertificateConverter().getCertificate(holder)
     }
 
     // =========================================================================
@@ -489,7 +495,7 @@ class MainActivity : AppCompatActivity() {
                     permissoes.forEach { perm ->
                         appendLine("""    <uses-permission android:name="$perm" />""")
                     }
-                    appendLine("""    <application android:label="${app.nome} Clone" android:theme="@style/Theme.AppCompat.Light.DarkActionBar">""")
+                    appendLine("""    <application android:label="${app.nome} Clone" android:theme="@style/Theme.AppCompat.NoActionBar">""")
                     telas.forEachIndexed { index, tela ->
                         if (index == 0) {
                             appendLine("""        <activity android:name=".$tela" android:exported="true">""")
@@ -506,7 +512,6 @@ class MainActivity : AppCompatActivity() {
                     appendLine("""</manifest>""")
                 }
 
-                // Extrai também um resumo da arquitetura DEX para guiar a recriação
                 val container = DexFileFactory.loadDexContainer(File(app.sourceDir), Opcodes.getDefault())
                 val classesProprias = mutableListOf<String>()
                 for (entryName in container.dexEntryNames) {
@@ -535,7 +540,6 @@ class MainActivity : AppCompatActivity() {
                     zip.write(guiaArquitetura.toByteArray())
                     zip.closeEntry()
 
-                    // Extrai todos os ícones e imagens PNG do APK original para você reutilizar
                     ZipFile(File(app.sourceDir)).use { originalZip ->
                         val entries = originalZip.entries()
                         while (entries.hasMoreElements()) {

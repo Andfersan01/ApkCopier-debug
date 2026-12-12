@@ -30,10 +30,10 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.google.android.material:material:1.12.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    implementation("com.android.tools.smali:smali-dexlib2:3.0.7")
-    implementation("com.android.tools.smali:smali-baksmali:3.0.7")
+    // Suas dependências atuais (dexlib2, baksmali, androidx, etc.)
+    implementation("com.android.tools.smali:smali-dexlib2:3.0.5")
+    implementation("com.android.tools.smali:smali-baksmali:3.0.5")
+
+    // Assinador oficial de APKs do Google (para gerar APKs instaláveis no Android)
+    implementation("com.android.tools.build:apksig:8.5.0")
 }

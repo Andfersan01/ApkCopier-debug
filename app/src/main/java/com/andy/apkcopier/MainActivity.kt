@@ -33,6 +33,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.StringWriter
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 data class AppItem(
@@ -171,8 +172,9 @@ class MainActivity : AppCompatActivity() {
     private fun mostrarOpcoesApp(app: AppItem) {
         val temSplits = !app.splitDirs.isNullOrEmpty()
         val opcoes = arrayOf(
-            "Buscar função / mecânica e copiar código real",
+            "Buscar função / moedas e copiar código real",
             if (temSplits) "Copiar arquivo APK completo (.apks)" else "Copiar arquivo .apk",
+            "Detectar motor do jogo / app (Unity, Godot, Nativo)",
             "Auditoria rápida de segurança"
         )
 
@@ -186,7 +188,8 @@ class MainActivity : AppCompatActivity() {
                         val ext = if (temSplits) ".apks" else ".apk"
                         salvarArquivoLauncher.launch("${app.pacote}$ext")
                     }
-                    2 -> rodarAuditoriaSeguranca(app.nome, app.pacote, app.sourceDir)
+                    2 -> inspecionarMotorApk(app.nome, app.sourceDir)
+                    3 -> rodarAuditoriaSeguranca(app.nome, app.pacote, app.sourceDir)
                 }
             }
             .show()
@@ -201,7 +204,16 @@ class MainActivity : AppCompatActivity() {
                     tempFile.outputStream().use { output -> input.copyTo(output) }
                 }
                 withContext(Dispatchers.Main) {
-                    abrirBuscadorDeFuncoes("APK Externo", tempFile.absolutePath)
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("APK Externo Carregado")
+                        .setItems(arrayOf(
+                            "Buscar função / moedas e copiar código real",
+                            "Detectar motor do jogo / app (Unity, Godot, Nativo)"
+                        )) { _, which ->
+                            if (which == 0) abrirBuscadorDeFuncoes("APK Externo", tempFile.absolutePath)
+                            else inspecionarMotorApk("APK Externo", tempFile.absolutePath)
+                        }
+                        .show()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -211,24 +223,86 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Expande frases naturais em palavras-chave técnicas de código Android
+    // Verifica bibliotecas nativas (.so) dentro do APK para identificar Unity, Godot, Unreal, etc.
+    private fun inspecionarMotorApk(nomeApp: String, caminhoApk: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val libsNativas = mutableListOf<String>()
+                ZipFile(File(caminhoApk)).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.name.endsWith(".so")) {
+                            libsNativas.add(entry.name.substringAfterLast('/'))
+                        }
+                    }
+                }
+
+                val unicas = libsNativas.distinct().sorted()
+                val diagnostico = when {
+                    unicas.any { it.contains("libil2cpp.so") || it.contains("libunity.so") } ->
+                        "🎮 Motor detectado: UNITY (IL2CPP / C#)\n\n⚠️ Onde estão as moedas e a lógica: Compiladas em código de máquina dentro de 'libil2cpp.so'. Os arquivos .dex contêm apenas anúncios, login e compras Google Play."
+                    unicas.any { it.contains("libgodot") } ->
+                        "🎮 Motor detectado: GODOT ENGINE\n\n⚠️ Onde estão as moedas e a lógica: Dentro dos scripts compilados do pacote Godot (.pck) e 'libgodot_android.so'."
+                    unicas.any { it.contains("libUE4.so") || it.contains("libUnreal.so") } ->
+                        "🎮 Motor detectado: UNREAL ENGINE\n\n⚠️ Onde estão as moedas e a lógica: Compiladas em C++ nativo dentro da biblioteca Unreal (.so)."
+                    unicas.any { it.contains("libcocos") } ->
+                        "🎮 Motor detectado: COCOS2D\n\n⚠️ Onde estão as moedas e a lógica: Em C++ (.so) ou scripts Lua/JS na pasta assets/."
+                    unicas.any { it.contains("libreactnative") || it.contains("libhermes") } ->
+                        "📱 Tecnologia: REACT NATIVE\n\n💡 Onde está a lógica: No arquivo 'index.android.bundle' dentro da pasta assets/."
+                    else ->
+                        "📱 Tecnologia: ANDROID NATIVO (Java / Kotlin)\n\n✅ Onde estão as moedas e a lógica: Diretamente nos arquivos .dex! Você pode usar a busca de funções normalmente."
+                }
+
+                val textoCompleto = buildString {
+                    appendLine(diagnostico)
+                    appendLine("\n=== BIBLIOTECAS NATIVAS ENCONTRADAS (${unicas.size}) ===")
+                    if (unicas.isEmpty()) appendLine("Nenhuma biblioteca .so encontrada.")
+                    else unicas.forEach { appendLine("• $it") }
+                }
+
+                withContext(Dispatchers.Main) {
+                    val scroll = ScrollView(this@MainActivity)
+                    val tv = TextView(this@MainActivity).apply {
+                        text = textoCompleto
+                        setPadding(32, 32, 32, 32)
+                        setTextIsSelectable(true)
+                    }
+                    scroll.addView(tv)
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Motor: $nomeApp")
+                        .setView(scroll)
+                        .setPositiveButton("Fechar", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Erro ao ler APK: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    // Expande frases naturais em palavras-chave técnicas específicas
     private fun expandirTermosBusca(consulta: String): List<String> {
         val limpa = consulta.lowercase().trim()
         val termos = mutableSetOf(limpa)
 
         val dicionarioSemantico = mapOf(
+            listOf("moeda", "moedas", "coin", "coins", "ouro", "gold", "saldo", "dinheiro") to
+                listOf("coin", "coins", "gold", "gem", "gems", "diamond", "wallet", "balance", "saldo", "moeda", "addcoins", "setcoins", "credit"),
             listOf("anima", "animacao", "animações", "movimento", "sprite", "transicao") to
                 listOf("animation", "animator", "objectanimator", "valueanimator", "lottie", "transition", "interpolate", "keyframe", "sprite", "tween"),
             listOf("comecar", "começar", "iniciar", "jogar", "start", "play") to
-                listOf("start", "play", "begin", "launch", "init", "startgame", "playgame", "onplay", "jogar", "comecar"),
+                listOf("startgame", "playgame", "onplay", "begin", "launch", "jogar", "comecar"),
             listOf("clique", "botao", "botão", "onclick", "toque", "touch") to
-                listOf("onclick", "ontouch", "setonclicklistener", "performclick", "tap", "button"),
+                listOf("onclick", "ontouch", "setonclicklistener", "performclick", "button"),
             listOf("login", "entrar", "conta", "senha", "autenticar") to
-                listOf("login", "signin", "auth", "authenticate", "password", "token", "oauth"),
+                listOf("login", "signin", "authenticate", "password", "token", "oauth"),
             listOf("som", "audio", "áudio", "musica", "música", "efeito") to
                 listOf("mediaplayer", "soundpool", "audiotrack", "audio", "sound", "music", "sfx"),
             listOf("salvar", "carregar", "progresso", "save", "load") to
-                listOf("save", "load", "sharedpreferences", "sqlite", "write", "read", "storage"),
+                listOf("save", "load", "sharedpreferences", "sqlite", "storage"),
             listOf("fase", "nivel", "nível", "mapa", "cena") to
                 listOf("level", "stage", "scene", "map", "world", "loadlevel")
         )
@@ -239,8 +313,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Também quebra palavras individuais maiores que 3 letras
-        limpa.split(" ", "_", "-", "(", ")").filter { it.length > 3 }.forEach { termos.add(it) }
+        // Evita palavras genéricas demais como "get", "set", "como", "para"
+        val stopWords = setOf("como", "para", "onde", "funciona", "funcionam", "achar", "get", "set")
+        limpa.split(" ", "_", "-", "(", ")")
+            .filter { it.length > 3 && !stopWords.contains(it) }
+            .forEach { termos.add(it) }
+
         return termos.toList()
     }
 
@@ -251,11 +329,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         val inputBusca = EditText(this).apply {
-            hint = "Ex: começar jogo, animações, onClick, login..."
+            hint = "Ex: moedas, coin, começar jogo, animações, login..."
         }
 
         val sugestoes = TextView(this).apply {
-            text = "Dica: Você pode digitar o nome da função (start, onClick) ou o que ela faz (como animações funcionam)."
+            text = "Bibliotecas de anúncios (AppsFlyer, Google Ads, Unity Ads) são filtradas automaticamente."
             textSize = 12f
             setPadding(0, 12, 0, 0)
         }
@@ -269,16 +347,56 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Buscar") { _, _ ->
                 val consulta = inputBusca.text.toString().trim()
                 if (consulta.isNotEmpty()) {
-                    executarBuscaInteligente(nomeApp, caminhoApk, consulta)
+                    executarBuscaInteligente(caminhoApk, consulta)
                 }
             }
             .setNegativeButton("Cancelar", null)
             .show()
     }
 
-    private fun executarBuscaInteligente(nomeApp: String, caminhoApk: String, consultaOriginal: String) {
+    private fun ehBibliotecaExterna(nomeClasse: String): Boolean {
+        val prefixosIgnorados = listOf(
+            "android.",
+            "androidx.",
+            "kotlin.",
+            "kotlinx.",
+            "java.",
+            "javax.",
+            "dalvik.",
+            "com.google.",
+            "com.appsflyer.",
+            "com.applovin.",
+            "com.unity3d.",
+            "com.facebook.",
+            "com.ironsource.",
+            "com.vungle.",
+            "com.mbridge.",
+            "com.bytedance.",
+            "com.chartboost.",
+            "com.inmobi.",
+            "com.adjust.",
+            "coil.",
+            "okhttp3.",
+            "okio.",
+            "retrofit2.",
+            "org.jetbrains.",
+            "org.slf4j.",
+            "io.reactivex."
+        )
+        if (prefixosIgnorados.any { nomeClasse.startsWith(it) }) return true
+
+        // Filtra também classes ofuscadas do SDK AppsFlyer (ex: AFa1cSDK, AFb1qSDK, AFAdRevenueData)
+        val nomeSimples = nomeClasse.substringAfterLast('.')
+        if (nomeSimples.startsWith("AF") && (nomeSimples.endsWith("SDK") || nomeSimples.startsWith("AFAd") || nomeSimples.startsWith("AFLogger"))) {
+            return true
+        }
+
+        return false
+    }
+
+    private fun executarBuscaInteligente(caminhoApk: String, consultaOriginal: String) {
         val palavrasChave = expandirTermosBusca(consultaOriginal)
-        Toast.makeText(this, "Buscando por: ${palavrasChave.take(4).joinToString(", ")}...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Buscando por: ${palavrasChave.take(5).joinToString(", ")}...", Toast.LENGTH_SHORT).show()
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -289,31 +407,24 @@ class MainActivity : AppCompatActivity() {
                     val dexFile = container.getEntry(entryName)?.dexFile ?: continue
                     for (classDef in dexFile.classes) {
                         val nomeClasse = classDef.type.removePrefix("L").removeSuffix(";").replace('/', '.')
-                        if (nomeClasse.startsWith("android.") ||
-                            nomeClasse.startsWith("androidx.") ||
-                            nomeClasse.startsWith("kotlin.") ||
-                            nomeClasse.startsWith("kotlinx.") ||
-                            nomeClasse.startsWith("com.google.android.gms.")
-                        ) {
-                            continue
-                        }
+                        if (ehBibliotecaExterna(nomeClasse)) continue
 
                         for (method in classDef.methods) {
                             if (method.name.startsWith("<")) continue
                             var matchMotivo = ""
 
                             val nomeMetodoLower = method.name.lowercase()
-                            val nomeClasseLower = nomeClasse.lowercase()
+                            val nomeClasseSimplesLower = nomeClasse.substringAfterLast('.').lowercase()
 
                             // 1. Verifica nome do método ou da classe
                             val termoDireto = palavrasChave.firstOrNull {
-                                nomeMetodoLower.contains(it) || nomeClasseLower.substringAfterLast('.').contains(it)
+                                nomeMetodoLower.contains(it) || nomeClasseSimplesLower.contains(it)
                             }
                             if (termoDireto != null) {
                                 matchMotivo = "Função/Classe: '$termoDireto'"
                             }
 
-                            // 2. Verifica strings ou chamadas de API internas da função
+                            // 2. Verifica strings, variáveis (campos) ou chamadas internas
                             if (matchMotivo.isEmpty()) {
                                 val impl = method.implementation
                                 if (impl != null) {
@@ -327,11 +438,19 @@ class MainActivity : AppCompatActivity() {
                                                         break
                                                     }
                                                 }
+                                                is FieldReference -> {
+                                                    val campo = ref.name.lowercase()
+                                                    val termoCampo = palavrasChave.firstOrNull { campo.contains(it) }
+                                                    if (termoCampo != null) {
+                                                        matchMotivo = "Variável: ${ref.name}"
+                                                        break
+                                                    }
+                                                }
                                                 is MethodReference -> {
                                                     val chamada = "${ref.definingClass}->${ref.name}".lowercase()
                                                     val termoApi = palavrasChave.firstOrNull { chamada.contains(it) }
                                                     if (termoApi != null) {
-                                                        matchMotivo = "Usa API: ${ref.definingClass.substringAfterLast('/').removeSuffix(";")}.${ref.name}()"
+                                                        matchMotivo = "Chama: ${ref.definingClass.substringAfterLast('/').removeSuffix(";")}.${ref.name}()"
                                                         break
                                                     }
                                                 }
@@ -352,18 +471,18 @@ class MainActivity : AppCompatActivity() {
                                     )
                                 )
                             }
-                            if (encontrados.size >= 120) break
+                            if (encontrados.size >= 150) break
                         }
-                        if (encontrados.size >= 120) break
+                        if (encontrados.size >= 150) break
                     }
-                    if (encontrados.size >= 120) break
+                    if (encontrados.size >= 150) break
                 }
 
                 withContext(Dispatchers.Main) {
                     if (encontrados.isEmpty()) {
                         Toast.makeText(
                             this@MainActivity,
-                            "Nenhuma função Java/Kotlin encontrada para '$consultaOriginal'. (Se for jogo Unity/Godot, a lógica fica nos arquivos .so)",
+                            "Nada encontrado no código Java/Kotlin para '$consultaOriginal'. Use 'Detectar motor do jogo' para ver se usa Unity/Godot (.so).",
                             Toast.LENGTH_LONG
                         ).show()
                     } else {
@@ -384,7 +503,7 @@ class MainActivity : AppCompatActivity() {
         }.toTypedArray()
 
         AlertDialog.Builder(this)
-            .setTitle("Funções encontradas (${lista.size})")
+            .setTitle("Funções do App (${lista.size})")
             .setItems(itens) { _, index ->
                 exibirCodigoDaFuncao(lista[index])
             }
@@ -392,12 +511,10 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // Gera tanto o resumo legível (fluxo lógico) quanto o código Smali completo da função
     private fun exibirCodigoDaFuncao(item: MetodoEncontrado) {
         Toast.makeText(this, "Extraindo código...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                // 1. Extrai fluxo lógico (chamadas, campos alterados e textos usados na função)
                 val resumoLogico = buildString {
                     appendLine("// === RESUMO DO QUE ESTA FUNÇÃO FAZ ===")
                     val impl = item.method.implementation
@@ -424,7 +541,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 2. Descompila o código Smali real via baksmali
                 val stringWriter = StringWriter()
                 val options = BaksmaliOptions()
                 val classDefinition = ClassDefinition(options, item.classDef)

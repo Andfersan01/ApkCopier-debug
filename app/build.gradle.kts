@@ -11,8 +11,8 @@ android {
         applicationId = "com.andy.apkcopier"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
     }
 
     buildTypes {
@@ -52,11 +52,12 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Motor de Engenharia Reversa DEX / Smali
+    // Engenharia Reversa + Recompilador Smali -> DEX
     implementation("com.android.tools.smali:smali-dexlib2:3.0.5")
     implementation("com.android.tools.smali:smali-baksmali:3.0.5")
+    implementation("com.android.tools.smali:smali:3.0.5")
 
-    // Assinatura digital de APKs modificados e geração de certificado
+    // Assinatura digital de APKs e Certificado X.509
     implementation("com.android.tools.build:apksig:8.5.0")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
-}
+} 

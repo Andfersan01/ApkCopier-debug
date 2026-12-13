@@ -147,7 +147,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         construirInterfaceStudio()
-        carregarAppsInstalados()
     }
 
     // =========================================================================
@@ -973,4 +972,4 @@ class MainActivity : AppCompatActivity() {
         val signer = JcaContentSignerBuilder("SHA256WithRSA").build(privateKey)
         return JcaX509CertificateConverter().getCertificate(certBuilder.build(signer))
     }
-}
+} 

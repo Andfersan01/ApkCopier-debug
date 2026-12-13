@@ -45,7 +45,10 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11n
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c
+import com.android.tools.smali.dexlib2.rewriter.ClassDefRewriter
 import com.android.tools.smali.dexlib2.rewriter.DexRewriter
+import com.android.tools.smali.dexlib2.rewriter.InstructionRewriter
+import com.android.tools.smali.dexlib2.rewriter.MethodRewriter
 import com.android.tools.smali.dexlib2.rewriter.Rewriter
 import com.android.tools.smali.dexlib2.rewriter.RewriterModule
 import com.android.tools.smali.dexlib2.rewriter.Rewriters
@@ -165,7 +168,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val titulo = TextView(this).apply {
-            text = "⚡ DEX FORGE STUDIO"
+            text = "⚡ DEX FORGE STUDIO v2.1"
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -519,7 +522,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         val avisoSplits = if (!app.splitDirs.isNullOrEmpty()) {
-            "\n⚠️ Nota: Este app usa Split APKs (${app.splitDirs.size} módulos extras)."
+            "\n🧩 Fusão automática ativa: ${app.splitDirs.size} Split APKs serão mesclados."
         } else ""
 
         cardBuild.addView(TextView(this).apply {
@@ -823,49 +826,56 @@ class MainActivity : AppCompatActivity() {
 
                     val container = DexFileFactory.loadDexContainer(File(app.sourceDir), Opcodes.getDefault())
 
+                    // Usa as classes concretas ClassDefRewriter / MethodRewriter / InstructionRewriter
+                    // para evitar qualquer recursão (StackOverflowError)
                     val rewriter = DexRewriter(object : RewriterModule() {
                         override fun getClassDefRewriter(rewriters: Rewriters): Rewriter<ClassDef> {
-                            return Rewriter { classDef ->
-                                classesCompiladasManualmente[classDef.type]
-                                    ?: rewriters.classDefRewriter.rewrite(classDef)
+                            return object : ClassDefRewriter(rewriters) {
+                                override fun rewrite(classDef: ClassDef): ClassDef {
+                                    return classesCompiladasManualmente[classDef.type]
+                                        ?: super.rewrite(classDef)
+                                }
                             }
                         }
 
                         override fun getMethodRewriter(rewriters: Rewriters): Rewriter<Method> {
-                            return Rewriter { method ->
-                                val chave = "${method.definingClass}->${method.name}"
-                                if (metodosNeutralizados.contains(chave) && method.implementation != null) {
-                                    val base = rewriters.methodRewriter.rewrite(method)
-                                    object : Method by base {
-                                        override fun getImplementation(): MethodImplementation {
-                                            return criarCorpoSeguroParaRetorno(
-                                                method.returnType,
-                                                method.implementation?.registerCount ?: 1
-                                            )
+                            return object : MethodRewriter(rewriters) {
+                                override fun rewrite(method: Method): Method {
+                                    val chave = "${method.definingClass}->${method.name}"
+                                    if (metodosNeutralizados.contains(chave) && method.implementation != null) {
+                                        val base = super.rewrite(method)
+                                        return object : Method by base {
+                                            override fun getImplementation(): MethodImplementation {
+                                                return criarCorpoSeguroParaRetorno(
+                                                    method.returnType,
+                                                    method.implementation?.registerCount ?: 1
+                                                )
+                                            }
                                         }
                                     }
-                                } else {
-                                    rewriters.methodRewriter.rewrite(method)
+                                    return super.rewrite(method)
                                 }
                             }
                         }
 
                         override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> {
-                            return Rewriter { inst ->
-                                if (inst is Instruction21c && inst.reference is StringReference && textosSubstituidos.isNotEmpty()) {
-                                    val orig = (inst.reference as StringReference).string
-                                    var valor = orig
-                                    textosSubstituidos.forEach { (de, para) ->
-                                        if (valor.contains(de)) valor = valor.replace(de, para)
-                                    }
-                                    if (valor != orig) {
-                                        val novaRef = object : BaseStringReference() {
-                                            override fun getString(): String = valor
+                            return object : InstructionRewriter(rewriters) {
+                                override fun rewrite(inst: Instruction): Instruction {
+                                    if (inst is Instruction21c && inst.reference is StringReference && textosSubstituidos.isNotEmpty()) {
+                                        val orig = (inst.reference as StringReference).string
+                                        var valor = orig
+                                        textosSubstituidos.forEach { (de, para) ->
+                                            if (valor.contains(de)) valor = valor.replace(de, para)
                                         }
-                                        return@Rewriter ImmutableInstruction21c(inst.opcode, inst.registerA, novaRef)
+                                        if (valor != orig) {
+                                            val novaRef = object : BaseStringReference() {
+                                                override fun getString(): String = valor
+                                            }
+                                            return ImmutableInstruction21c(inst.opcode, inst.registerA, novaRef)
+                                        }
                                     }
+                                    return super.rewrite(inst)
                                 }
-                                rewriters.instructionRewriter.rewrite(inst)
                             }
                         }
                     })
@@ -886,8 +896,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                ZipFile(File(app.sourceDir)).use { zipIn ->
-                    ZipOutputStream(FileOutputStream(unsignedApk)).use { zipOut ->
+                val entradasAdicionadas = mutableSetOf<String>()
+
+                ZipOutputStream(FileOutputStream(unsignedApk)).use { zipOut ->
+                    // 1. Grava primeiro o APK principal (base.apk)
+                    ZipFile(File(app.sourceDir)).use { zipIn ->
                         val entries = zipIn.entries()
                         while (entries.hasMoreElements()) {
                             val entry = entries.nextElement()
@@ -895,6 +908,7 @@ class MainActivity : AppCompatActivity() {
                             if (nome.startsWith("META-INF/") &&
                                 (nome.endsWith(".SF") || nome.endsWith(".RSA") || nome.endsWith(".DSA") || nome == "META-INF/MANIFEST.MF")
                             ) continue
+                            if (!entradasAdicionadas.add(nome)) continue
 
                             val novaEntry = ZipEntry(nome)
                             when {
@@ -923,6 +937,38 @@ class MainActivity : AppCompatActivity() {
                                     zipOut.putNextEntry(novaEntry)
                                     zipIn.getInputStream(entry).use { it.copyTo(zipOut) }
                                     zipOut.closeEntry()
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Mescla automaticamente bibliotecas e assets dos Split APKs (se existirem)
+                    app.splitDirs?.forEach { splitPath ->
+                        val splitFile = File(splitPath)
+                        if (splitFile.exists()) {
+                            ZipFile(splitFile).use { zipSplit ->
+                                val entries = zipSplit.entries()
+                                while (entries.hasMoreElements()) {
+                                    val entry = entries.nextElement()
+                                    val nome = entry.name
+                                    if (nome == "AndroidManifest.xml" || nome == "resources.arsc" || nome.startsWith("META-INF/")) continue
+                                    if (!entradasAdicionadas.add(nome)) continue
+
+                                    val novaEntry = ZipEntry(nome)
+                                    if (nome.endsWith(".so")) {
+                                        val bytes = zipSplit.getInputStream(entry).use { it.readBytes() }
+                                        novaEntry.method = ZipEntry.STORED
+                                        novaEntry.size = bytes.size.toLong()
+                                        novaEntry.compressedSize = bytes.size.toLong()
+                                        novaEntry.crc = CRC32().apply { update(bytes) }.value
+                                        zipOut.putNextEntry(novaEntry)
+                                        zipOut.write(bytes)
+                                        zipOut.closeEntry()
+                                    } else {
+                                        zipOut.putNextEntry(novaEntry)
+                                        zipSplit.getInputStream(entry).use { it.copyTo(zipOut) }
+                                        zipOut.closeEntry()
+                                    }
                                 }
                             }
                         }

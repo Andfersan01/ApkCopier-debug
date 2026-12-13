@@ -60,6 +60,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.StringWriter
 import java.math.BigInteger
 import java.security.KeyPairGenerator
@@ -168,7 +169,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val titulo = TextView(this).apply {
-            text = "⚡ DEX FORGE STUDIO v2.1"
+            text = "⚡ DEX FORGE STUDIO v2.2"
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -522,7 +523,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         val avisoSplits = if (!app.splitDirs.isNullOrEmpty()) {
-            "\n🧩 Fusão automática ativa: ${app.splitDirs.size} Split APKs serão mesclados."
+            "\n🧩 Fusão streaming ativa: ${app.splitDirs.size} Split APKs serão mesclados."
         } else ""
 
         cardBuild.addView(TextView(this).apply {
@@ -794,6 +795,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Grava entradas ZipEntry.STORED (como .so de 150MB+ e resources.arsc) em blocos de 64KB
+    // sem carregar o ficheiro inteiro na RAM (evita OutOfMemoryError)
+    private fun escreverEntradaStoredEmStreaming(
+        inputProvider: () -> InputStream,
+        nomeEntrada: String,
+        zipOut: ZipOutputStream
+    ) {
+        val crc = CRC32()
+        var tamanhoTotal = 0L
+        val buffer = ByteArray(65536)
+
+        // Passagem 1: calcula CRC32 e tamanho exato lendo em blocos de 64KB
+        inputProvider().use { input ->
+            while (true) {
+                val lidos = input.read(buffer)
+                if (lidos <= 0) break
+                crc.update(buffer, 0, lidos)
+                tamanhoTotal += lidos
+            }
+        }
+
+        val entry = ZipEntry(nomeEntrada).apply {
+            method = ZipEntry.STORED
+            size = tamanhoTotal
+            compressedSize = tamanhoTotal
+            this.crc = crc.value
+        }
+
+        zipOut.putNextEntry(entry)
+        // Passagem 2: copia os bytes em streaming direto para o APK final
+        inputProvider().use { input ->
+            while (true) {
+                val lidos = input.read(buffer)
+                if (lidos <= 0) break
+                zipOut.write(buffer, 0, lidos)
+            }
+        }
+        zipOut.closeEntry()
+    }
+
     private fun compilarApkRecriado(app: AppItem) {
         Toast.makeText(this, "Recompilando e assinando APK...", Toast.LENGTH_LONG).show()
         lifecycleScope.launch(Dispatchers.IO) {
@@ -826,8 +867,6 @@ class MainActivity : AppCompatActivity() {
 
                     val container = DexFileFactory.loadDexContainer(File(app.sourceDir), Opcodes.getDefault())
 
-                    // Usa as classes concretas ClassDefRewriter / MethodRewriter / InstructionRewriter
-                    // para evitar qualquer recursão (StackOverflowError)
                     val rewriter = DexRewriter(object : RewriterModule() {
                         override fun getClassDefRewriter(rewriters: Rewriters): Rewriter<ClassDef> {
                             return object : ClassDefRewriter(rewriters) {
@@ -897,9 +936,10 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val entradasAdicionadas = mutableSetOf<String>()
+                val copyBuffer = ByteArray(65536)
 
                 ZipOutputStream(FileOutputStream(unsignedApk)).use { zipOut ->
-                    // 1. Grava primeiro o APK principal (base.apk)
+                    // 1. Grava primeiro o APK principal (base.apk) em streaming
                     ZipFile(File(app.sourceDir)).use { zipIn ->
                         val entries = zipIn.entries()
                         while (entries.hasMoreElements()) {
@@ -910,39 +950,41 @@ class MainActivity : AppCompatActivity() {
                             ) continue
                             if (!entradasAdicionadas.add(nome)) continue
 
-                            val novaEntry = ZipEntry(nome)
                             when {
                                 dexModificados.containsKey(nome) -> {
                                     val f = dexModificados[nome]!!
-                                    zipOut.putNextEntry(novaEntry)
-                                    FileInputStream(f).use { it.copyTo(zipOut) }
+                                    zipOut.putNextEntry(ZipEntry(nome))
+                                    FileInputStream(f).use { it.copyTo(zipOut, copyBuffer.size) }
                                     zipOut.closeEntry()
                                 }
                                 novoIconeBytes != null && nome.contains("ic_launcher") && nome.endsWith(".png") -> {
-                                    zipOut.putNextEntry(novaEntry)
+                                    zipOut.putNextEntry(ZipEntry(nome))
                                     zipOut.write(novoIconeBytes!!)
                                     zipOut.closeEntry()
                                 }
                                 nome == "resources.arsc" || nome.endsWith(".so") -> {
-                                    val bytes = zipIn.getInputStream(entry).use { it.readBytes() }
-                                    novaEntry.method = ZipEntry.STORED
-                                    novaEntry.size = bytes.size.toLong()
-                                    novaEntry.compressedSize = bytes.size.toLong()
-                                    novaEntry.crc = CRC32().apply { update(bytes) }.value
-                                    zipOut.putNextEntry(novaEntry)
-                                    zipOut.write(bytes)
-                                    zipOut.closeEntry()
+                                    escreverEntradaStoredEmStreaming(
+                                        { zipIn.getInputStream(entry) },
+                                        nome,
+                                        zipOut
+                                    )
                                 }
                                 else -> {
-                                    zipOut.putNextEntry(novaEntry)
-                                    zipIn.getInputStream(entry).use { it.copyTo(zipOut) }
+                                    zipOut.putNextEntry(ZipEntry(nome))
+                                    zipIn.getInputStream(entry).use { input ->
+                                        while (true) {
+                                            val r = input.read(copyBuffer)
+                                            if (r <= 0) break
+                                            zipOut.write(copyBuffer, 0, r)
+                                        }
+                                    }
                                     zipOut.closeEntry()
                                 }
                             }
                         }
                     }
 
-                    // 2. Mescla automaticamente bibliotecas e assets dos Split APKs (se existirem)
+                    // 2. Mescla bibliotecas e assets dos Split APKs em streaming (zero uso extra de RAM)
                     app.splitDirs?.forEach { splitPath ->
                         val splitFile = File(splitPath)
                         if (splitFile.exists()) {
@@ -954,19 +996,21 @@ class MainActivity : AppCompatActivity() {
                                     if (nome == "AndroidManifest.xml" || nome == "resources.arsc" || nome.startsWith("META-INF/")) continue
                                     if (!entradasAdicionadas.add(nome)) continue
 
-                                    val novaEntry = ZipEntry(nome)
                                     if (nome.endsWith(".so")) {
-                                        val bytes = zipSplit.getInputStream(entry).use { it.readBytes() }
-                                        novaEntry.method = ZipEntry.STORED
-                                        novaEntry.size = bytes.size.toLong()
-                                        novaEntry.compressedSize = bytes.size.toLong()
-                                        novaEntry.crc = CRC32().apply { update(bytes) }.value
-                                        zipOut.putNextEntry(novaEntry)
-                                        zipOut.write(bytes)
-                                        zipOut.closeEntry()
+                                        escreverEntradaStoredEmStreaming(
+                                            { zipSplit.getInputStream(entry) },
+                                            nome,
+                                            zipOut
+                                        )
                                     } else {
-                                        zipOut.putNextEntry(novaEntry)
-                                        zipSplit.getInputStream(entry).use { it.copyTo(zipOut) }
+                                        zipOut.putNextEntry(ZipEntry(nome))
+                                        zipSplit.getInputStream(entry).use { input ->
+                                            while (true) {
+                                                val r = input.read(copyBuffer)
+                                                if (r <= 0) break
+                                                zipOut.write(copyBuffer, 0, r)
+                                            }
+                                        }
                                         zipOut.closeEntry()
                                     }
                                 }

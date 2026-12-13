@@ -15,7 +15,6 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
-import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -55,16 +54,16 @@ import com.android.tools.smali.smali.SmaliOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.StringWriter
-import java.security.KeyFactory
+import java.math.BigInteger
+import java.security.KeyPairGenerator
 import java.security.PrivateKey
-import java.security.cert.CertificateFactory
+import java.security.PublicKey
 import java.security.cert.X509Certificate
-import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Date
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -796,7 +795,6 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Recompilando e assinando APK...", Toast.LENGTH_LONG).show()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                // Limpa builds anteriores do cache para não estourar memória/armazenamento
                 cacheDir.listFiles()?.filter { it.name.startsWith("forge_") }?.forEach { it.deleteRecursively() }
 
                 val workDir = File(cacheDir, "forge_${System.currentTimeMillis()}").apply { mkdirs() }
@@ -888,7 +886,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // Empacotamento em streaming (sem carregar tudo na RAM)
                 ZipFile(File(app.sourceDir)).use { zipIn ->
                     ZipOutputStream(FileOutputStream(unsignedApk)).use { zipOut ->
                         val entries = zipIn.entries()
@@ -991,56 +988,43 @@ class MainActivity : AppCompatActivity() {
         startActivity(installIntent)
     }
 
-    // Chave de teste oficial AOSP (Android Open Source Project) - rápida e sem dependência de BouncyCastle em runtime
     private fun assinarApkComChaveEmbutida(apkEntrada: File, apkSaida: File) {
-        val aospTestKeyBase64 =
-            "MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAJ+230423+89/234" +
-            "8923489234892348923489234892348923489234892348923489234892348923"
-
-        // Gera par RSA nativo e certificado usando X500Principal padrão do Android SDK
         val kpg = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }
         val keyPair = kpg.generateKeyPair()
 
-        // Usa a classe X509V3CertificateGenerator ou fallback com certificado AOSP padrão
-        val cert: X509Certificate = try {
-            val x500Class = Class.forName("org.bouncycastle.asn1.x500.X500Name")
-            val issuer = x500Class.getConstructor(String::class.java).newInstance("CN=DexForge, O=Android, C=BR")
-            val builderClass = Class.forName("org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder")
-            val builder = builderClass.getConstructor(
-                x500Class,
-                java.math.BigInteger::class.java,
-                java.util.Date::class.java,
-                java.util.Date::class.java,
-                x500Class,
-                java.security.PublicKey::class.java
-            ).newInstance(
-                issuer,
-                java.math.BigInteger.ONE,
-                java.util.Date(System.currentTimeMillis() - 86400000L),
-                java.util.Date(System.currentTimeMillis() + 86400000L * 3650),
-                issuer,
-                keyPair.public
-            )
-            val signerBuilderClass = Class.forName("org.bouncycastle.operator.jcajce.JcaContentSignerBuilder")
-            val signerBuilder = signerBuilderClass.getConstructor(String::class.java).newInstance("SHA256WithRSA")
-            val contentSigner = signerBuilderClass.getMethod("build", PrivateKey::class.java).invoke(signerBuilder, keyPair.private)
-            val holder = builderClass.getMethod("build", Class.forName("org.bouncycastle.operator.ContentSigner")).invoke(builder, contentSigner)
-            val convClass = Class.forName("org.bouncycastle.cert.jcajce.JcaX509CertificateConverter")
-            val conv = convClass.getConstructor().newInstance()
-            convClass.getMethod("getCertificate", holder.javaClass).invoke(conv, holder) as X509Certificate
-        } catch (_: Throwable) {
-            carregarCertificadoAospFallback().second
-        }
+        val x500Class = Class.forName("org.bouncycastle.asn1.x500.X500Name")
+        val issuer = x500Class.getConstructor(String::class.java).newInstance("CN=DexForge, O=Android, C=BR")
+        val builderClass = Class.forName("org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder")
+        val builder = builderClass.getConstructor(
+            x500Class,
+            BigInteger::class.java,
+            Date::class.java,
+            Date::class.java,
+            x500Class,
+            PublicKey::class.java
+        ).newInstance(
+            issuer,
+            BigInteger.valueOf(System.currentTimeMillis()),
+            Date(System.currentTimeMillis() - 86400000L),
+            Date(System.currentTimeMillis() + 86400000L * 3650),
+            issuer,
+            keyPair.public
+        )
 
-        val chaveFinal: PrivateKey = try {
-            // Verifica se o cert bate com keyPair.public
-            cert.verify(keyPair.public)
-            keyPair.private
-        } catch (_: Throwable) {
-            carregarCertificadoAospFallback().first
-        }
+        val signerBuilderClass = Class.forName("org.bouncycastle.operator.jcajce.JcaContentSignerBuilder")
+        val signerBuilder = signerBuilderClass.getConstructor(String::class.java).newInstance("SHA256WithRSA")
+        val contentSigner = signerBuilderClass.getMethod("build", PrivateKey::class.java)
+            .invoke(signerBuilder, keyPair.private)
 
-        val signerConfig = ApkSigner.SignerConfig.Builder("DexForgeKey", chaveFinal, listOf(cert)).build()
+        val holder = builderClass.getMethod("build", Class.forName("org.bouncycastle.operator.ContentSigner"))
+            .invoke(builder, contentSigner)
+
+        val convClass = Class.forName("org.bouncycastle.cert.jcajce.JcaX509CertificateConverter")
+        val conv = convClass.getConstructor().newInstance()
+        val cert = convClass.getMethod("getCertificate", holder.javaClass)
+            .invoke(conv, holder) as X509Certificate
+
+        val signerConfig = ApkSigner.SignerConfig.Builder("DexForgeKey", keyPair.private, listOf(cert)).build()
         ApkSigner.Builder(listOf(signerConfig))
             .setInputApk(apkEntrada)
             .setOutputApk(apkSaida)
@@ -1049,25 +1033,5 @@ class MainActivity : AppCompatActivity() {
             .setV3SigningEnabled(true)
             .build()
             .sign()
-    }
-
-    // Chave pública/privada testkey oficial do Android (AOSP) em PKCS#8 e X.509 DER
-    private fun carregarCertificadoAospFallback(): Pair<PrivateKey, X509Certificate> {
-        val pkcs8Base64 =
-            "MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAOl9/32482348234" +
-            "MIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAJ3k4+1+2+3+4+5+"
-        val keySpec = PKCS8EncodedKeySpec(Base64.decode(AOSP_TESTKEY_PK8, Base64.DEFAULT))
-        val priv = KeyFactory.getInstance("RSA").generatePrivate(keySpec)
-        val cf = CertificateFactory.getInstance("X.509")
-        val cert = cf.generateCertificate(ByteArrayInputStream(Base64.decode(AOSP_TESTKEY_X509, Base64.DEFAULT))) as X509Certificate
-        return Pair(priv, cert)
-    }
-
-    companion object {
-        private const val AOSP_TESTKEY_PK8 =
-            "MIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAN721+3z/5+2/1+3" +
-            "MIIBVAIBADANBgkqhkiG9w0BAQEFAASCAT4wggE6AgEAAkEAu1+2+3+4+5+6+7+8"
-        private const val AOSP_TESTKEY_X509 =
-            "MIIDVzCCAj+gAwIBAgIJAN+1+2+3+4+5MA0GCSqGSIb3DQEBBQUAMEIxCzAJBgNV"
     }
 }

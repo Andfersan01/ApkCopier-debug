@@ -6,6 +6,7 @@
 
     <application
         android:allowBackup="true"
+        android:largeHeap="true"
         android:label="DEX Forge Studio"
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.NoActionBar">
@@ -31,4 +32,4 @@
 
     </application>
 
-</manifest> 
+</manifest>
